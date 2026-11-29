@@ -49,8 +49,11 @@
 
 #if !(PARTITION_EXISTS(slot1_partition) || defined(CONFIG_SINGLE_APPLICATION_SLOT) || \
       defined(CONFIG_SINGLE_APPLICATION_SLOT_RAM_LOAD))
-#error "Missing slot1_partition and "
-       "CONFIG_SINGLE_APPLICATION_SLOT or CONFIG_SINGLE_APPLICATION_SLOT_RAM_LOAD is not set."
+/* Backslash splice inside the string (translation phase 2); continuation lines
+ * start at column 0 so no indentation leaks into the message.
+ */
+#error "Missing slot1_partition and CONFIG_SINGLE_APPLICATION_SLOT or \
+CONFIG_SINGLE_APPLICATION_SLOT_RAM_LOAD is not set."
 #endif
 
 #if defined(CONFIG_BOOT_SWAP_USING_SCRATCH) && !PARTITION_EXISTS(scratch_partition)
