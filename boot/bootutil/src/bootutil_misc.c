@@ -53,6 +53,8 @@
 
 BOOT_LOG_MODULE_DECLARE(mcuboot);
 
+#define UNSET_SWAP_SIZE 0xFFFFFFFF
+
 #if !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0
 
 #if (!defined(MCUBOOT_DIRECT_XIP) && !defined(MCUBOOT_RAM_LOAD)) || \
@@ -86,19 +88,27 @@ fih_ret boot_fih_memequal(void const* s1, void const* s2, size_t n) {
 }
 #else
 fih_ret boot_fih_memequal(void const* s1, void const* s2, size_t n) {
-    size_t i;
-    uint8_t* s1_p = (uint8_t*)s1;
-    uint8_t* s2_p = (uint8_t*)s2;
+    volatile size_t i;
+    volatile size_t i_rev;
+    const volatile uint8_t* s1_p = s1;
+    const volatile uint8_t* s2_p = s2;
     FIH_DECLARE(ret, FIH_FAILURE);
 
+    i_rev = n;
     for (i = 0; i < n; i++) {
-        if (s1_p[i] != s2_p[i]) {
+        if (s1_p[i] != s2_p[n - i_rev]) {
             goto out;
         }
+
+        if ((i + i_rev) != n) {
+            goto out;
+        }
+
+        i_rev--;
     }
 
     if (i == n) {
-        ret = FIH_SUCCESS;
+        FIH_SET(ret, FIH_SUCCESS);
     }
 
 out :
@@ -108,7 +118,7 @@ out :
 
 int
 boot_status_entries(int image_index, const struct flash_area* fap) {
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     if (flash_area_get_id(fap) == FLASH_AREA_IMAGE_SCRATCH) {
         return BOOT_STATUS_STATE_COUNT;
     }
@@ -129,25 +139,25 @@ boot_status_off(const struct flash_area* fap) {
 
     elem_sz = flash_area_align(fap);
 
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     if (flash_area_get_id(fap) == FLASH_AREA_IMAGE_SCRATCH) {
         off_from_end = boot_scratch_trailer_sz(elem_sz);
     }
     else {
     #endif
         off_from_end = boot_trailer_sz(elem_sz);
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     }
     #endif
 
-    assert(off_from_end <= flash_area_get_size(fap));
+    ASSERT(off_from_end <= flash_area_get_size(fap));
     return flash_area_get_size(fap) - off_from_end;
 }
 
 #ifdef MCUBOOT_ENC_IMAGES
 static inline uint32_t
 boot_enc_key_off(const struct flash_area* fap, uint8_t slot) {
-    #if MCUBOOT_SWAP_SAVE_ENCTLV
+    #ifdef MCUBOOT_SWAP_SAVE_ENCTLV
     return boot_swap_size_off(fap) - ((slot + 1) * BOOT_ENC_TLV_ALIGN_SIZE);
     #else
     return boot_swap_size_off(fap) - ((slot + 1) * BOOT_ENC_KEY_ALIGN_SIZE);
@@ -159,15 +169,13 @@ boot_enc_key_off(const struct flash_area* fap, uint8_t slot) {
  * This functions tries to locate the status area after an aborted swap,
  * by looking for the magic in the possible locations.
  *
- * If the magic is successfully found, a flash_area * is returned and it
- * is the responsibility of the called to close it.
- *
- * @returns flash_area pointer on success, NULL on failure.
+ * @returns the flash_area pointer of the first area whose magic is good;
+ *          NULL if no area has a good magic, or if reading one fails.
  */
 struct flash_area const* boot_find_status(const struct boot_loader_state* state, int image_index) {
     struct flash_area const* fa_p = NULL;
     struct flash_area const* areas[] = {
-        #if MCUBOOT_SWAP_USING_SCRATCH
+        #ifdef MCUBOOT_SWAP_USING_SCRATCH
         state->scratch.area,
         #endif
         state->imgs[image_index][BOOT_SLOT_PRIMARY].area,
@@ -191,16 +199,15 @@ struct flash_area const* boot_find_status(const struct boot_loader_state* state,
         if (rc != 0) {
             BOOT_LOG_ERR("Failed to read status from %d, err %d\n",
                          flash_area_get_id(fa_p), rc);
-            fa_p = NULL;
-            break;
+            return NULL;
         }
 
         if (BOOT_MAGIC_GOOD == boot_magic_decode(magic)) {
-            break;
+            return fa_p;
         }
     }
 
-    return fa_p;
+    return NULL;
 }
 
 int
@@ -210,6 +217,15 @@ boot_read_swap_size(const struct flash_area* fap, uint32_t* swap_size) {
 
     off = boot_swap_size_off(fap);
     rc  = flash_area_read(fap, off, swap_size, sizeof *swap_size);
+
+    /*
+     * Checks that the swap size is at least set (for flash-based devices or devices with NVM
+     * where the default erase value is 0xff). This does not check that the size is valid for a
+     * given image.
+     */
+    if ((*swap_size == 0) || (*swap_size == UNSET_SWAP_SIZE)) {
+        return BOOT_EFLASH;
+    }
 
     return rc;
 }
@@ -241,7 +257,7 @@ boot_read_enc_key(const struct flash_area* fap, uint8_t slot, struct boot_status
     uint8_t* read_dst;
     uint32_t read_size;
 
-    #if MCUBOOT_SWAP_SAVE_ENCTLV
+    #ifdef MCUBOOT_SWAP_SAVE_ENCTLV
     /* In this case we have stored entire encryted TLV in swap-state and bs->enckey
      * will be decrypted from the TLV.
      */
@@ -268,7 +284,7 @@ boot_read_enc_key(const struct flash_area* fap, uint8_t slot, struct boot_status
             BOOT_LOG_ERR("boot_read_enc_key: No key, read all 0xFF");
             return false;
         }
-        #if MCUBOOT_SWAP_SAVE_ENCTLV
+        #ifdef MCUBOOT_SWAP_SAVE_ENCTLV
         else {
             /* read_dst is the same as bs->enctlv[slot], and serves as a source
              * of the encrypted key.
@@ -327,7 +343,7 @@ boot_write_enc_keys(const struct flash_area* fap, const struct boot_status* bs) 
         BOOT_LOG_DBG("writing enc_key; fa_id=%d off=0x%lx (0x%lx)",
                      flash_area_get_id(fap), (unsigned long)off,
                      (unsigned long)flash_area_get_off(fap) + off);
-        #if MCUBOOT_SWAP_SAVE_ENCTLV
+        #ifdef MCUBOOT_SWAP_SAVE_ENCTLV
         rc = flash_area_write(fap, off, bs->enctlv[slot], BOOT_ENC_TLV_ALIGN_SIZE);
         #else
         rc = flash_area_write(fap, off, bs->enckey[slot], BOOT_ENC_KEY_ALIGN_SIZE);
@@ -380,10 +396,10 @@ boot_read_image_size(struct boot_loader_state *state, int slot, uint32_t *size)
     uint32_t protect_tlv_size;
     int rc;
 
-    assert(slot == BOOT_SLOT_PRIMARY || slot == BOOT_SLOT_SECONDARY);
+    ASSERT(slot == BOOT_SLOT_PRIMARY || slot == BOOT_SLOT_SECONDARY);
 
     fap = BOOT_IMG_AREA(state, slot);
-    assert(fap != NULL);
+    ASSERT(fap != NULL);
 
     off = BOOT_TLV_OFF(boot_img_hdr(state, slot));
 
@@ -437,26 +453,26 @@ boot_initialize_area(struct boot_loader_state *state, int flash_area)
     if (flash_area == FLASH_AREA_IMAGE_PRIMARY(BOOT_CURR_IMG(state))) {
         out_sectors = BOOT_IMG(state, BOOT_SLOT_PRIMARY).sectors;
         out_num_sectors = &BOOT_IMG(state, BOOT_SLOT_PRIMARY).num_sectors;
-#if BOOT_NUM_SLOTS > 1
+    #if (BOOT_NUM_SLOTS > 1)
     } else if (flash_area == FLASH_AREA_IMAGE_SECONDARY(BOOT_CURR_IMG(state))) {
         out_sectors = BOOT_IMG(state, BOOT_SLOT_SECONDARY).sectors;
         out_num_sectors = &BOOT_IMG(state, BOOT_SLOT_SECONDARY).num_sectors;
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     } else if (flash_area == FLASH_AREA_IMAGE_SCRATCH) {
         out_sectors = state->scratch.sectors;
         out_num_sectors = &state->scratch.num_sectors;
-#endif
-#endif
+    #endif
+    #endif
     } else {
         return BOOT_EFLASH;
     }
 
-#ifdef MCUBOOT_USE_FLASH_AREA_GET_SECTORS
+    #ifdef MCUBOOT_USE_FLASH_AREA_GET_SECTORS
     rc = flash_area_get_sectors(flash_area, &num_sectors, out_sectors);
-#else
+    #else
     _Static_assert(sizeof(int) <= sizeof(uint32_t), "Fix needed");
     rc = flash_area_to_sectors(flash_area, (int *)&num_sectors, out_sectors);
-#endif /* defined(MCUBOOT_USE_FLASH_AREA_GET_SECTORS) */
+    #endif /* defined(MCUBOOT_USE_FLASH_AREA_GET_SECTORS) */
     if (rc != 0) {
         return rc;
     }
@@ -480,8 +496,8 @@ boot_verify_logical_sectors(int faid, const struct flash_area *fa)
     bool device_with_erase;
     uint32_t wbs;
 
-    assert(fa != NULL);
-    assert(faid != 0);
+    ASSERT(fa != NULL);
+    ASSERT(faid != 0);
 
     slot_off = (uint32_t)flash_area_get_off(fa);
     slot_size = (uint32_t)flash_area_get_size(fa);
@@ -581,11 +597,11 @@ boot_initialize_area(struct boot_loader_state *state, int flash_area)
     } else if (flash_area == FLASH_AREA_IMAGE_SECONDARY(BOOT_CURR_IMG(state))) {
         area_size = flash_area_get_size(BOOT_IMG_AREA(state, BOOT_SLOT_SECONDARY));
         out_num_sectors = &BOOT_IMG(state, BOOT_SLOT_SECONDARY).num_sectors;
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     } else if (flash_area == FLASH_AREA_IMAGE_SCRATCH) {
         area_size = flash_area_get_size(state->scratch.area);
         out_num_sectors = &state->scratch.num_sectors;
-#endif
+    #endif
     } else {
         return BOOT_EFLASH;
     }
@@ -602,21 +618,21 @@ static uint32_t
 boot_write_sz(struct boot_loader_state *state)
 {
     uint32_t elem_sz;
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     uint32_t align;
-#endif
+    #endif
 
     /* Figure out what size to write update status update as.  The size depends
      * on what the minimum write size is for scratch area, active image slot.
      * We need to use the bigger of those 2 values.
      */
     elem_sz = flash_area_align(BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY));
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     align = flash_area_align(BOOT_SCRATCH_AREA(state));
     if (align > elem_sz) {
         elem_sz = align;
     }
-#endif
+    #endif
 
     return elem_sz;
 }
@@ -629,47 +645,47 @@ boot_read_sectors(struct boot_loader_state *state, struct boot_sector_buffer *se
 
     image_index = BOOT_CURR_IMG(state);
 
-#if !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0
+    #if !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0
     if (sectors == NULL) {
         sectors = &sector_buffers;
     }
 
     BOOT_IMG(state, BOOT_SLOT_PRIMARY).sectors =
         sectors->primary[image_index];
-#if BOOT_NUM_SLOTS > 1
+    #if (BOOT_NUM_SLOTS > 1)
     BOOT_IMG(state, BOOT_SLOT_SECONDARY).sectors =
         sectors->secondary[image_index];
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     state->scratch.sectors = sectors->scratch;
-#endif
-#endif
-#else
+    #endif
+    #endif
+    #else
     (void)sectors;
-#endif /* !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0 */
+    #endif /* !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0 */
 
     rc = boot_initialize_area(state, FLASH_AREA_IMAGE_PRIMARY(image_index));
     if (rc != 0) {
         return BOOT_EFLASH;
     }
 
-#if BOOT_NUM_SLOTS > 1
+    #if (BOOT_NUM_SLOTS > 1)
     rc = boot_initialize_area(state, FLASH_AREA_IMAGE_SECONDARY(image_index));
     if (rc != 0) {
         /* We need to differentiate from the primary image issue */
         return BOOT_EFLASH_SEC;
     }
 
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     rc = boot_initialize_area(state, FLASH_AREA_IMAGE_SCRATCH);
     if (rc != 0) {
         return BOOT_EFLASH;
     }
-#endif
-#endif
+    #endif
+    #endif
 
     BOOT_WRITE_SZ(state) = boot_write_sz(state);
 
-#if defined(MCUBOOT_VERIFY_LOGICAL_SECTORS)
+    #if defined(MCUBOOT_VERIFY_LOGICAL_SECTORS)
     BOOT_LOG_INF("boot_read_sectors: verify image %d slots", image_index);
     BOOT_LOG_INF("boot_read_sectors: BOOT_SLOT_PRIMARY");
     if (boot_verify_logical_sectors(FLASH_AREA_IMAGE_PRIMARY(image_index),
@@ -688,13 +704,13 @@ boot_read_sectors(struct boot_loader_state *state, struct boot_sector_buffer *se
         rc = BOOT_EFLASH;
     }
 
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     BOOT_LOG_INF("boot_read_sectors: SCRATCH");
     if (boot_verify_logical_sectors(FLASH_AREA_IMAGE_SCRATCH, state->scratch.area) != 0) {
         rc = BOOT_EFLASH;
     }
-#endif /* MCUBOOT_SWAP_USING_SCRATCH */
-#endif /* defined(MCUBOOT_VERIFY_LOGICAL_SECTORS) */
+    #endif /* MCUBOOT_SWAP_USING_SCRATCH */
+    #endif /* defined(MCUBOOT_VERIFY_LOGICAL_SECTORS) */
 
     return rc;
 }
@@ -748,15 +764,15 @@ void boot_fetch_slot_state_sizes(void)
         /* With logical sectors there are no per-slot sector arrays to point
          * at: boot_initialize_area() derives the count from the area size.
          */
-#if !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0
+        #if !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || (MCUBOOT_LOGICAL_SECTOR_SIZE == 0)
         BOOT_IMG(state, BOOT_SLOT_PRIMARY).sectors = sector_buffers.primary[image_index];
-#if BOOT_NUM_SLOTS > 1
+        #if (BOOT_NUM_SLOTS > 1)
         BOOT_IMG(state, BOOT_SLOT_SECONDARY).sectors = sector_buffers.secondary[image_index];
-#if MCUBOOT_SWAP_USING_SCRATCH
+        #ifdef MCUBOOT_SWAP_USING_SCRATCH
         state->scratch.sectors = sector_buffers.scratch;
-#endif
-#endif
-#endif /* !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0 */
+        #endif
+        #endif
+        #endif /* !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0 */
 
         /* Determine the sector layout of the image slots and scratch area. */
         rc = boot_read_sectors_recovery(state);

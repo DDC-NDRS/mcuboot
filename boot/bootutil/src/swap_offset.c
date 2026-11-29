@@ -77,6 +77,26 @@ uint32_t find_last_idx(struct boot_loader_state *state, uint32_t swap_size)
     return last_idx;
 }
 
+bool swap_size_valid(struct boot_loader_state *state, uint32_t swap_size)
+{
+    uint32_t sector_sz;
+    uint32_t trailer_sectors;
+    uint32_t num_sectors;
+
+    sector_sz = boot_img_sector_size(state, BOOT_SLOT_PRIMARY, 0);
+    trailer_sectors = (boot_trailer_sz(BOOT_WRITE_SZ(state)) + sector_sz - 1) / sector_sz;
+    num_sectors = boot_img_num_sectors(state, BOOT_SLOT_PRIMARY);
+
+    /* This is the bound swap_run() checks before starting a new swap: the
+     * swapped sectors must end before the first trailer sector.
+     */
+    if (num_sectors <= trailer_sectors) {
+        return false;
+    }
+
+    return swap_size <= (num_sectors - trailer_sectors) * sector_sz;
+}
+
 int boot_read_image_header(struct boot_loader_state *state, int slot,
                            struct image_header *out_hdr, struct boot_status *bs)
 {
@@ -106,6 +126,14 @@ int boot_read_image_header(struct boot_loader_state *state, int slot,
 
             if (fap == NULL || boot_read_swap_size(fap, &swap_size)) {
                 rc = BOOT_EFLASH;
+                goto done;
+            }
+
+            /* Check to see if something has manipulated or corrupted the swap status area */
+            if (!swap_size_valid(state, swap_size)) {
+                BOOT_LOG_ERR("Swap size value: %" PRIu32 " larger than max image size: %" PRIu32,
+                             swap_size, app_max_size(state));
+                rc = BOOT_EBADSTATUS;
                 goto done;
             }
 
@@ -175,7 +203,7 @@ int boot_read_image_header(struct boot_loader_state *state, int slot,
         }
     }
 
-    assert(fap != NULL);
+    ASSERT(fap != NULL);
 
     rc = flash_area_read(fap, off, out_hdr, sizeof *out_hdr);
     if (rc != 0) {
@@ -229,8 +257,7 @@ int swap_read_status_bytes(const struct flash_area *fap, struct boot_loader_stat
     int found_idx;
     uint8_t write_sz;
     int rc;
-    int last_rc;
-    int erased_sections;
+    int invalid;
     int i;
 
     max_entries = boot_status_entries(BOOT_CURR_IMG(state), fap);
@@ -239,10 +266,11 @@ int swap_read_status_bytes(const struct flash_area *fap, struct boot_loader_stat
         return BOOT_EBADARGS;
     }
 
-    erased_sections = 0;
+    /* The status entries are written in order from the first one. Walking backwards, an erased
+     * entry below a written one is a gap.
+     */
+    invalid = 0;
     found_idx = -1;
-    /* Skip erased sectors at the end */
-    last_rc = 1;
     write_sz = BOOT_WRITE_SZ(state);
     off = boot_status_off(fap);
     for (i = max_entries; i > 0; i--) {
@@ -252,18 +280,18 @@ int swap_read_status_bytes(const struct flash_area *fap, struct boot_loader_stat
         }
 
         if (bootutil_buffer_is_erased(fap, &status, 1)) {
-            if (rc != last_rc) {
-                erased_sections++;
+            if (found_idx != -1) {
+                invalid = 1;
+                break;
             }
         } else {
             if (found_idx == -1) {
                 found_idx = i;
             }
         }
-        last_rc = rc;
     }
 
-    if (erased_sections > 1) {
+    if (invalid) {
         /* This means there was an error writing status on the last swap. Tell user and move on
          * to validation!
          */
@@ -275,7 +303,7 @@ int swap_read_status_bytes(const struct flash_area *fap, struct boot_loader_stat
         /* With validation of the primary slot disabled, there is no way to be sure the swapped
          * primary slot is OK, so abort!
          */
-        assert(0);
+        return BOOT_EBADSTATUS;
 #endif
     }
 
@@ -399,12 +427,16 @@ int swap_status_source(struct boot_loader_state *state)
     image_index = BOOT_CURR_IMG(state);
     rc = boot_read_swap_state(state->imgs[image_index][BOOT_SLOT_PRIMARY].area,
                               &state_primary_slot);
-    assert(rc == 0);
+    if (rc != 0) {
+        return BOOT_STATUS_SOURCE_ERROR;
+    }
     BOOT_LOG_SWAP_STATE("Primary image", &state_primary_slot);
 
     rc = boot_read_swap_state(state->imgs[image_index][BOOT_SLOT_SECONDARY].area,
                               &state_secondary_slot);
-    assert(rc == 0);
+    if (rc != 0) {
+        return BOOT_STATUS_SOURCE_ERROR;
+    }
     BOOT_LOG_SWAP_STATE("Secondary image", &state_secondary_slot);
 
     if (state_primary_slot.magic == BOOT_MAGIC_GOOD &&
@@ -419,10 +451,10 @@ int swap_status_source(struct boot_loader_state *state)
     return BOOT_STATUS_SOURCE_NONE;
 }
 
-static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state *state,
-                              struct boot_status *bs, const struct flash_area *fap_pri,
-                              const struct flash_area *fap_sec, bool skip_primary,
-                              bool skip_secondary)
+static int boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state *state,
+                             struct boot_status *bs, const struct flash_area *fap_pri,
+                             const struct flash_area *fap_sec, bool skip_primary,
+                             bool skip_secondary)
 {
     uint32_t pri_off;
     uint32_t sec_off;
@@ -435,17 +467,23 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state *st
 
     if (bs->state == BOOT_STATUS_STATE_0) {
         if (skip_primary == true) {
-            BOOT_LOG_DBG("Skipping erase of secondary 0x%x and copy from primary 0x%x", sec_off,
-                         pri_off);
+            BOOT_LOG_DBG("Skipping erase of secondary 0x%" PRIx32
+                         " and copy from primary 0x%" PRIx32,
+                         sec_off, pri_off);
         } else {
             /* Copy from slot 0 X to slot 1 X */
-            BOOT_LOG_DBG("Erasing secondary 0x%x of 0x%x", sec_off, sz);
+            BOOT_LOG_DBG("Erasing secondary 0x%" PRIx32 " of 0x%" PRIx32, sec_off, sz);
             rc = boot_erase_region(fap_sec, sec_off, sz, false);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
-            BOOT_LOG_DBG("Copying primary 0x%x -> secondary 0x%x of 0x%x", pri_off, sec_off, sz);
+            BOOT_LOG_DBG("Copying primary 0x%" PRIx32 " -> secondary 0x%" PRIx32 " of 0x%" PRIx32,
+                         pri_off, sec_off, sz);
             rc = BOOT_COPY_REGION(state, fap_pri, fap_sec, pri_off, sec_off, sz, 0);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         rc = boot_write_status(state, bs);
@@ -455,19 +493,24 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state *st
 
     if (bs->state == BOOT_STATUS_STATE_1) {
         if (skip_secondary == true) {
-            BOOT_LOG_DBG("Skipping erase of primary 0x%x and copy from secondary 0x%x", pri_off,
-                         sec_up_off);
+            BOOT_LOG_DBG("Skipping erase of primary 0x%" PRIx32
+                         " and copy from secondary 0x%" PRIx32,
+                         pri_off, sec_up_off);
         } else {
             /* Erase slot 0 X */
-            BOOT_LOG_DBG("Erasing primary 0x%x of 0x%x", pri_off, sz);
+            BOOT_LOG_DBG("Erasing primary 0x%" PRIx32 " of 0x%" PRIx32, pri_off, sz);
             rc = boot_erase_region(fap_pri, pri_off, sz, false);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
             /* Copy from slot 1 (X + 1) to slot 0 X */
-            BOOT_LOG_DBG("Copying secondary 0x%x -> primary 0x%x of 0x%x", sec_up_off, pri_off,
-                         sz);
+            BOOT_LOG_DBG("Copying secondary 0x%" PRIx32 " -> primary 0x%" PRIx32 " of 0x%" PRIx32,
+                         sec_up_off, pri_off, sz);
             rc = BOOT_COPY_REGION(state, fap_sec, fap_pri, sec_up_off, pri_off, sz, 0);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         rc = boot_write_status(state, bs);
@@ -475,12 +518,14 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state *st
         bs->state = BOOT_STATUS_STATE_0;
         BOOT_STATUS_ASSERT(rc == 0);
     }
+
+    return 0;
 }
 
-static void boot_swap_sectors_revert(int idx, uint32_t sz, struct boot_loader_state *state,
-                                     struct boot_status *bs, const struct flash_area *fap_pri,
-                                     const struct flash_area *fap_sec, uint32_t sector_sz,
-                                     bool skip_primary, bool skip_secondary)
+static int boot_swap_sectors_revert(int idx, uint32_t sz, struct boot_loader_state *state,
+                                    struct boot_status *bs, const struct flash_area *fap_pri,
+                                    const struct flash_area *fap_sec, uint32_t sector_sz,
+                                    bool skip_primary, bool skip_secondary)
 {
     uint32_t pri_off;
     uint32_t sec_off;
@@ -496,17 +541,23 @@ static void boot_swap_sectors_revert(int idx, uint32_t sz, struct boot_loader_st
 
     if (bs->state == BOOT_STATUS_STATE_0) {
         if (skip_primary == true) {
-            BOOT_LOG_DBG("Skipping erase of secondary 0x%x and copy from primary 0x%x", sec_off,
-                         pri_off);
+            BOOT_LOG_DBG("Skipping erase of secondary 0x%" PRIx32
+                         " and copy from primary 0x%" PRIx32,
+                         sec_off, pri_off);
         } else {
             /* Copy from slot 0 X to slot 1 X */
-            BOOT_LOG_DBG("Erasing secondary 0x%x of 0x%x", sec_off, sz);
+            BOOT_LOG_DBG("Erasing secondary 0x%" PRIx32 " of 0x%" PRIx32, sec_off, sz);
             rc = boot_erase_region(fap_sec, sec_off, sz, false);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
-            BOOT_LOG_DBG("Copying primary 0x%x -> secondary 0x%x of 0x%x", pri_off, sec_off, sz);
+            BOOT_LOG_DBG("Copying primary 0x%" PRIx32 " -> secondary 0x%" PRIx32 " of 0x%" PRIx32,
+                         pri_off, sec_off, sz);
             rc = BOOT_COPY_REGION(state, fap_pri, fap_sec, pri_off, sec_off, sz, sector_sz);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         rc = boot_write_status(state, bs);
@@ -516,19 +567,24 @@ static void boot_swap_sectors_revert(int idx, uint32_t sz, struct boot_loader_st
 
     if (bs->state == BOOT_STATUS_STATE_1) {
         if (skip_secondary == true) {
-            BOOT_LOG_DBG("Skipping erase of primary 0x%x and copy from secondary 0x%x", pri_off,
-                         sec_up_off);
+            BOOT_LOG_DBG("Skipping erase of primary 0x%" PRIx32
+                         " and copy from secondary 0x%" PRIx32,
+                         pri_off, sec_up_off);
         } else {
             /* Erase slot 0 X */
-            BOOT_LOG_DBG("Erasing primary 0x%x of 0x%x", pri_off, sz);
+            BOOT_LOG_DBG("Erasing primary 0x%" PRIx32 " of 0x%" PRIx32, pri_off, sz);
             rc = boot_erase_region(fap_pri, pri_off, sz, false);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
             /* Copy from slot 1 (X + 1) to slot 0 X */
-            BOOT_LOG_DBG("Copying secondary 0x%x -> primary 0x%x of 0x%x", sec_up_off, pri_off,
-                         sz);
+            BOOT_LOG_DBG("Copying secondary 0x%" PRIx32 " -> primary 0x%" PRIx32 " of 0x%" PRIx32,
+                         sec_up_off, pri_off, sz);
             rc = BOOT_COPY_REGION(state, fap_sec, fap_pri, sec_up_off, pri_off, sz, 0);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         rc = boot_write_status(state, bs);
@@ -536,6 +592,8 @@ static void boot_swap_sectors_revert(int idx, uint32_t sz, struct boot_loader_st
         bs->state = BOOT_STATUS_STATE_0;
         BOOT_STATUS_ASSERT(rc == 0);
     }
+
+    return 0;
 }
 
 /*
@@ -548,8 +606,8 @@ static void boot_swap_sectors_revert(int idx, uint32_t sz, struct boot_loader_st
  * This function handles the issue by making the revert look like a permanent
  * upgrade (by initializing the secondary slot).
  */
-void fixup_revert(const struct boot_loader_state *state, struct boot_status *bs,
-                  const struct flash_area *fap_sec)
+int fixup_revert(const struct boot_loader_state *state, struct boot_status *bs,
+                 const struct flash_area *fap_sec)
 {
     struct boot_swap_state swap_state;
     int rc;
@@ -558,32 +616,46 @@ void fixup_revert(const struct boot_loader_state *state, struct boot_status *bs,
     (void)state;
 #endif
 
-    /* No fixup required */
-    if (bs->swap_type != BOOT_SWAP_TYPE_REVERT ||
-        bs->idx != BOOT_STATUS_IDX_0) {
-        return;
+    /* No fixup required.  Swap-offset uses two states per index, so the
+     * index alone does not show that no status has been written yet.
+     */
+    if (bs->swap_type != BOOT_SWAP_TYPE_REVERT || !boot_status_is_reset(bs)) {
+        return 0;
     }
 
     memset(&swap_state, 0, sizeof(struct boot_swap_state));
     rc = boot_read_swap_state(fap_sec, &swap_state);
-    assert(rc == 0);
+    if (rc != 0) {
+        return rc;
+    }
 
     BOOT_LOG_SWAP_STATE("Secondary image", &swap_state);
 
-    if (swap_state.magic == BOOT_MAGIC_UNSET) {
+    /* Redo the fixup unless it completed: a power loss while writing the
+     * magic can leave it reading as bad rather than unset.
+     */
+    if (swap_state.magic != BOOT_MAGIC_GOOD) {
         rc = swap_scramble_trailer_sectors(state, fap_sec);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
 
         rc = boot_write_copy_done(fap_sec);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
 
         rc = swap_status_init(state, fap_sec, bs);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
     }
+
+    return 0;
 }
 
-void swap_run(struct boot_loader_state *state, struct boot_status *bs,
-              uint32_t copy_size)
+int swap_run(struct boot_loader_state *state, struct boot_status *bs,
+             uint32_t copy_size)
 {
     uint32_t sz;
     uint32_t sector_sz;
@@ -605,10 +677,10 @@ void swap_run(struct boot_loader_state *state, struct boot_status *bs,
     sector_sz = boot_img_sector_size(state, BOOT_SLOT_PRIMARY, 0);
 
     fap_pri = BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY);
-    assert(fap_pri != NULL);
+    ASSERT(fap_pri != NULL);
 
     fap_sec = BOOT_IMG_AREA(state, BOOT_SLOT_SECONDARY);
-    assert(fap_sec != NULL);
+    ASSERT(fap_sec != NULL);
 
     /* When starting a new swap upgrade, check that there is enough space */
     if (boot_status_is_reset(bs)) {
@@ -626,28 +698,37 @@ void swap_run(struct boot_loader_state *state, struct boot_status *bs,
 
         if (last_idx >= first_trailer_idx) {
             BOOT_LOG_WRN("Not enough free space to run swap upgrade");
-            BOOT_LOG_WRN("required %d bytes but only %d are available",
+            BOOT_LOG_WRN("required %" PRIu32 " bytes but only %" PRIu32 " are available",
                          (last_idx + 1) * sector_sz,
                          first_trailer_idx * sector_sz);
             bs->swap_type = BOOT_SWAP_TYPE_NONE;
-            return;
+            return 0;
         }
     }
 
-    fixup_revert(state, bs, fap_sec);
+    rc = fixup_revert(state, bs, fap_sec);
+    if (rc != 0) {
+        return rc;
+    }
 
     /* Init areas for storing swap status */
     if (bs->idx == BOOT_STATUS_IDX_0) {
         if (bs->source != BOOT_STATUS_SOURCE_PRIMARY_SLOT) {
             rc = swap_scramble_trailer_sectors(state, fap_pri);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
             rc = swap_status_init(state, fap_pri, bs);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         rc = swap_scramble_trailer_sectors(state, fap_sec);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
     }
 
     /* Read the unprotected TLV sizes from the boot swap status area, this information might get
@@ -677,10 +758,13 @@ void swap_run(struct boot_loader_state *state, struct boot_status *bs,
             if (idx >= (bs->idx - BOOT_STATUS_IDX_0)) {
                 uint32_t mirror_idx = last_idx - idx;
 
-                boot_swap_sectors_revert(mirror_idx, sector_sz, state, bs, fap_pri, fap_sec,
-                                         sector_sz,
-                                         (mirror_idx > used_sectors_pri ? true : false),
-                                         (mirror_idx > used_sectors_sec ? true : false));
+                rc = boot_swap_sectors_revert(mirror_idx, sector_sz, state, bs, fap_pri,
+                                              fap_sec, sector_sz,
+                                              (mirror_idx > used_sectors_pri ? true : false),
+                                              (mirror_idx > used_sectors_sec ? true : false));
+                if (rc != 0) {
+                    return rc;
+                }
             }
 
             idx++;
@@ -692,23 +776,32 @@ void swap_run(struct boot_loader_state *state, struct boot_status *bs,
          */
         rc = boot_scramble_region(fap_sec, boot_img_sector_off(state, BOOT_SLOT_SECONDARY, 0),
                                   sector_sz, false);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
         rc = swap_scramble_trailer_sectors(state, fap_sec);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
     } else {
         while (idx <= last_idx) {
             if (idx >= (bs->idx - BOOT_STATUS_IDX_0)) {
-                boot_swap_sectors(idx, sector_sz, state, bs, fap_pri, fap_sec,
-                                  (idx > used_sectors_pri ? true : false),
-                                  (idx > used_sectors_sec ? true : false));
+                rc = boot_swap_sectors(idx, sector_sz, state, bs, fap_pri, fap_sec,
+                                       (idx > used_sectors_pri ? true : false),
+                                       (idx > used_sectors_sec ? true : false));
+                if (rc != 0) {
+                    return rc;
+                }
             }
 
             idx++;
         }
     }
+
+    return 0;
 }
 
-int app_max_size(struct boot_loader_state *state)
+uint32_t app_max_size(struct boot_loader_state *state)
 {
     uint32_t available_pri_sz;
     uint32_t available_sec_sz;
@@ -744,8 +837,8 @@ int boot_read_image_size(struct boot_loader_state *state, int slot, uint32_t *si
 #endif
 
     fap = BOOT_IMG_AREA(state, slot);
-    assert(fap != NULL);
-    assert(size != NULL);
+    ASSERT(fap != NULL);
+    ASSERT(size != NULL);
 
     *size = 0;
 

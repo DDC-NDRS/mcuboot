@@ -85,18 +85,9 @@ K_THREAD_STACK_DEFINE(boot_log_stack, CONFIG_MCUBOOT_LOG_THREAD_STACK_SIZE);
 struct k_thread boot_log_thread;
 volatile bool   boot_log_stop = false;
 K_SEM_DEFINE(boot_log_sem, 0, 1);
-
-/* log processing need to be initialized by the application */
-#define ZEPHYR_BOOT_LOG_START()     zephyr_boot_log_start()
-#define ZEPHYR_BOOT_LOG_STOP()      zephyr_boot_log_stop()
 #endif /* CONFIG_LOG_PROCESS_THREAD */
 #endif /* !IMMEDIATE && !MINIMAL */
 #endif /* CONFIG_LOG */
-
-#if !defined(ZEPHYR_BOOT_LOG_START)
-#define ZEPHYR_BOOT_LOG_START() ((void)0)
-#define ZEPHYR_BOOT_LOG_STOP()  ((void)0)
-#endif
 
 BOOT_LOG_MODULE_REGISTER(mcuboot);
 
@@ -232,11 +223,21 @@ int /**/main(void) {
          defined(CONFIG_BOOT_SWAP_USING_OFFSET)  || defined(CONFIG_BOOT_SWAP_USING_MOVE))
     bool has_upgrade;
     #endif
-
-    FIH_DECLARE(fih_rc, FIH_FAILURE);
+    #ifdef CONFIG_BOOT_SERIAL_WAIT_FOR_DFU
+    int timeout_in_ms;
+    uint32_t start;
+    #endif
 
     MCUBOOT_WATCHDOG_SETUP();
     MCUBOOT_WATCHDOG_FEED();
+
+    /* The mbedTLS heap must exist before the FIH delay RNG seeds, and both before any FIH macro */
+    os_heap_init();
+    #ifdef FIH_ENABLE_DELAY
+    (void) fih_delay_init();
+    #endif
+
+    FIH_DECLARE(fih_rc, FIH_FAILURE);
 
     #if !defined(MCUBOOT_DIRECT_XIP)
     BOOT_LOG_INF("Starting bootloader");
@@ -248,8 +249,6 @@ int /**/main(void) {
     /* LED init */
     io_led_init();
     #endif
-
-    os_heap_init();
 
     ZEPHYR_BOOT_LOG_START();
 
@@ -348,8 +347,8 @@ int /**/main(void) {
      * initial mcumgr command(s) into our buffers
      */
     rc = boot_console_init();
-    int timeout_in_ms = CONFIG_BOOT_SERIAL_WAIT_FOR_DFU_TIMEOUT;
-    uint32_t start = k_uptime_get_32();
+    timeout_in_ms = CONFIG_BOOT_SERIAL_WAIT_FOR_DFU_TIMEOUT;
+    start = k_uptime_get_32();
 
     #ifdef CONFIG_MCUBOOT_INDICATION_LED
     io_led_set(1);
@@ -465,9 +464,11 @@ int /**/main(void) {
                  rsp.br_image_off);
 #endif
 
-    BOOT_LOG_INF("Image version: v%d.%d.%d", rsp.br_hdr->ih_ver.iv_major,
-                                             rsp.br_hdr->ih_ver.iv_minor,
-                                             rsp.br_hdr->ih_ver.iv_revision);
+    BOOT_LOG_INF("Image version: v%" PRIu8 ".%" PRIu8 ".%" PRIu16 "+%" PRIu32,
+                 rsp.br_hdr->ih_ver.iv_major,
+                 rsp.br_hdr->ih_ver.iv_minor,
+                 rsp.br_hdr->ih_ver.iv_revision,
+                 rsp.br_hdr->ih_ver.iv_build_num);
 
     #if defined(MCUBOOT_DIRECT_XIP)
     BOOT_LOG_INF("Jumping to the image slot");

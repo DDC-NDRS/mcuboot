@@ -33,7 +33,8 @@
  */
 #if !defined(FLASH_ALIGN) || \
     !(PARTITION_EXISTS(slot0_partition)) || \
-    !(PARTITION_EXISTS(slot1_partition) || CONFIG_SINGLE_APPLICATION_SLOT) || \
+    !(PARTITION_EXISTS(slot1_partition)  || defined(CONFIG_SINGLE_APPLICATION_SLOT) || \
+      defined(CONFIG_SINGLE_APPLICATION_SLOT_RAM_LOAD)) || \
     (defined(CONFIG_BOOT_SWAP_USING_SCRATCH) && !PARTITION_EXISTS(scratch_partition))
 #error "Target support is incomplete; cannot build mcuboot."
 #endif
@@ -46,17 +47,43 @@
 #error "Missing slot0_partition definition."
 #endif
 
-#if !(PARTITION_EXISTS(slot1_partition) || CONFIG_SINGLE_APPLICATION_SLOT)
-#error "Missing slot1_partition and CONFIG_SINGLE_APPLICATION_SLOT is not set."
+#if !(PARTITION_EXISTS(slot1_partition) || defined(CONFIG_SINGLE_APPLICATION_SLOT) || \
+      defined(CONFIG_SINGLE_APPLICATION_SLOT_RAM_LOAD))
+#error "Missing slot1_partition and "
+       "CONFIG_SINGLE_APPLICATION_SLOT or CONFIG_SINGLE_APPLICATION_SLOT_RAM_LOAD is not set."
 #endif
 
 #if defined(CONFIG_BOOT_SWAP_USING_SCRATCH) && !PARTITION_EXISTS(scratch_partition)
 #error "Scratch swap requires scratch_partition definition."
 #endif
 
-#if (MCUBOOT_IMAGE_NUMBER == 2) && (!(PARTITION_EXISTS(slot2_partition)) || \
+#if (MCUBOOT_IMAGE_NUMBER > 1) && (!(PARTITION_EXISTS(slot2_partition)) || \
                                      !(PARTITION_EXISTS(slot3_partition)))
 #error "Target support is incomplete; cannot build mcuboot."
+#if (MCUBOOT_IMAGE_NUMBER > 2) && (!(PARTITION_EXISTS(slot4_partition)) || \
+                                     !(PARTITION_EXISTS(slot5_partition)))
+#error "Target support is incomplete; cannot build mcuboot."
+#if (MCUBOOT_IMAGE_NUMBER > 3) && (!(PARTITION_EXISTS(slot6_partition)) || \
+                                     !(PARTITION_EXISTS(slot7_partition)))
+#error "Target support is incomplete; cannot build mcuboot."
+#if (MCUBOOT_IMAGE_NUMBER > 4) && (!(PARTITION_EXISTS(slot8_partition)) || \
+                                     !(PARTITION_EXISTS(slot9_partition)))
+#error "Target support is incomplete; cannot build mcuboot."
+#if (MCUBOOT_IMAGE_NUMBER > 5) && (!(PARTITION_EXISTS(slot10_partition)) || \
+                                     !(PARTITION_EXISTS(slot11_partition)))
+#error "Target support is incomplete; cannot build mcuboot."
+#if (MCUBOOT_IMAGE_NUMBER > 6) && (!(PARTITION_EXISTS(slot12_partition)) || \
+                                     !(PARTITION_EXISTS(slot13_partition)))
+#error "Target support is incomplete; cannot build mcuboot."
+#if (MCUBOOT_IMAGE_NUMBER > 7) && (!(PARTITION_EXISTS(slot14_partition)) || \
+                                     !(PARTITION_EXISTS(slot15_partition)))
+#error "Target support is incomplete; cannot build mcuboot."
+#endif
+#endif
+#endif
+#endif
+#endif
+#endif
 #endif
 
 #endif /* H_TARGETS_TARGET_ */

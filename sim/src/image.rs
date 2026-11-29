@@ -50,7 +50,7 @@ use crate::depends::{
     PairDep,
     UpgradeInfo,
 };
-use crate::tlv::{ManifestGen, SigningKey, TlvGen, TlvFlags};
+use crate::tlv::{ManifestGen, SigningKey, TlvGen, TlvFlags, TlvKinds};
 use crate::utils::align_up;
 use typenum::{U32, U16};
 
@@ -554,6 +554,31 @@ impl ImagesBuilder {
         }
     }
 
+    /// Bootstrap from a secondary image that ends exactly on a sector boundary, over an
+    /// invalid primary image that extends into the following sector.
+    pub fn make_sector_aligned_bootstrap_image(self) -> Images {
+        let mut flash = self.flash;
+        let ram = self.ram.clone(); // TODO: Avoid this clone.
+        let images = self.slots.into_iter().enumerate().map(|(image_num, slots)| {
+            let dep = BoringDep::new(image_num, &NO_DEPS);
+            let primaries = install_image(&mut flash, &self.areadesc, &slots, 0,
+                ImageSize::Largest, &ram, &dep, ImageManipulation::BadSignature, Some(0));
+            let upgrades = install_image(&mut flash, &self.areadesc, &slots, 1,
+                ImageSize::SectorAligned, &ram, &dep, ImageManipulation::None, Some(0));
+            OneImage {
+                slots,
+                primaries,
+                upgrades,
+            }}).collect();
+        Images {
+            flash,
+            areadesc: self.areadesc,
+            images,
+            total_count: None,
+            ram: self.ram,
+        }
+    }
+
     /// If security_cnt is None then do not add a security counter TLV, otherwise add the specified value.
     pub fn make_image_with_security_counter(self, security_cnt: Option<u32>) -> Images {
         let mut flash = self.flash;
@@ -797,6 +822,26 @@ impl ImagesBuilder {
                 let mut flash = SimMultiFlash::new();
                 flash.insert(dev_id, dev);
                 (flash, Rc::new(areadesc), &[Caps::SwapUsingScratch, Caps::OverwriteUpgrade, Caps::SwapUsingMove, Caps::RamLoad, Caps::DirectXip])
+            }
+            DeviceName::RA6M3 => {
+                // Renesas Flash: 8 sectors of 8K, 30 sectors of 32K (1MB variant). 
+                let dev = SimFlash::new(vec![
+                                        //First 8 sectors of 8K (64K), these are usually used to store mcuboot
+                                        8 * 1024, 8 * 1024, 8 * 1024, 8 * 1024, 8 * 1024, 8 * 1024, 8 * 1024, 8 * 1024,
+                                        //Next 30 sectors of 32K (960K), these are usually used to store the images
+                                        32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024,
+                                        32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024,
+                                        32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024, 32*1024 ],
+                                        align as usize, erased_val);
+                let dev_id = 0;
+                let mut areadesc = AreaDesc::new();
+                areadesc.add_flash_sectors(dev_id, &dev);
+                areadesc.add_image(0x020000, 0x020000, FlashId::Image0, dev_id);
+                areadesc.add_image(0x040000, 0x020000, FlashId::Image1, dev_id);
+                areadesc.add_image(0x060000, 0x020000, FlashId::ImageScratch, dev_id);
+                let mut flash = SimMultiFlash::new();
+                flash.insert(dev_id, dev);
+                (flash, Rc::new(areadesc), &[Caps::SwapUsingMove, Caps::SwapUsingOffset])
             }
         }
     }
@@ -1042,6 +1087,207 @@ impl Images {
         fails > 0
     }
 
+    /// Sweep power loss over the revert path with the interrupted flash
+    /// write torn: all but the last byte of its payload is programmed.
+    /// This reaches states an interruption between whole operations cannot,
+    /// such as a partially written trailer magic (`BOOT_MAGIC_BAD`) after
+    /// power loss inside `boot_write_magic` during revert fixup, the
+    /// failure reported in issue #1966.
+    pub fn run_revert_with_torn_writes(&self) -> bool {
+        if !Caps::SwapUsingMove.present() || !Caps::modifies_flash() {
+            return false;
+        }
+
+        if skip_slow_test() {
+            return false;
+        }
+
+        let mut fails = 0;
+
+        // Perform a normal test upgrade; the unconfirmed image makes the
+        // next boot start a revert.
+        let mut upgraded = self.flash.clone();
+        if !c::boot_go(&mut upgraded, &self.areadesc, None, None,
+                       false).success() {
+            error!("Failed upgrade before torn-write revert");
+            return true;
+        }
+        if !self.verify_images(&upgraded, 0, 1) {
+            error!("Image mismatch after upgrade before torn-write revert");
+            return true;
+        }
+
+        // Count the flash operations of an uninterrupted revert.
+        let mut clean = upgraded.clone();
+        let mut counter = 0;
+        if !c::boot_go(&mut clean, &self.areadesc, Some(&mut counter), None,
+                       false).success() {
+            error!("Failed uninterrupted revert");
+            return true;
+        }
+        let total = -counter;
+
+        for stop in 1 ..= total {
+            info!("Try interruption {} with torn-write mode", stop);
+            let mut flash = upgraded.clone();
+            let mut counter = stop;
+            if !c::boot_go_torn(&mut flash, &self.areadesc, Some(&mut counter),
+                                None, false).interrupted() {
+                warn!("Should have stopped revert at interruption point");
+                fails += 1;
+            }
+
+            if !c::boot_go(&mut flash, &self.areadesc, None, None,
+                           false).success() {
+                warn!("Should have finished revert after torn write at {}",
+                      stop);
+                fails += 1;
+            }
+
+            if !self.verify_images(&flash, 0, 0) {
+                warn!("Image in the primary slot after revert is invalid \
+                       at torn write {}", stop);
+                fails += 1;
+            }
+            if !self.verify_images(&flash, 1, 1) {
+                warn!("Image in the secondary slot after revert is invalid \
+                       at torn write {}", stop);
+                fails += 1;
+            }
+            if !self.verify_trailers(&flash, 0, BOOT_MAGIC_GOOD,
+                                     BOOT_FLAG_SET, BOOT_FLAG_SET) {
+                warn!("Mismatched trailer for the primary slot after revert \
+                       at torn write {}", stop);
+                fails += 1;
+            }
+            if !self.verify_trailers(&flash, 1, BOOT_MAGIC_UNSET,
+                                     BOOT_FLAG_UNSET, BOOT_FLAG_UNSET) {
+                warn!("Mismatched trailer for the secondary slot after \
+                       revert at torn write {}", stop);
+                fails += 1;
+            }
+        }
+
+        if fails > 0 {
+            error!("Error testing torn-write revert with {} fails", fails);
+        }
+
+        fails > 0
+    }
+
+    /// Interrupt a revert twice: once at each flash operation of the boot
+    /// that starts the revert, and then again early in the boot that
+    /// resumes it.  The revert must still complete on the following boot,
+    /// leaving the original image in the primary slot.
+    ///
+    /// With `torn` set, each interrupted write is torn as in
+    /// `run_revert_with_torn_writes`: all but the last byte of it reaches
+    /// flash, as when power is lost while it is being programmed.
+    pub fn run_revert_with_double_fails(&self, torn: bool) -> bool {
+        // The second interruption is only tried within this many flash
+        // operations of the resuming boot.  The windows this test targets
+        // are all in the trailer setup at the start of that boot.
+        const SECOND_FAIL_WINDOW: i32 = 16;
+
+        if Caps::OverwriteUpgrade.present() || !Caps::modifies_flash() ||
+            !self.is_swap_upgrade() {
+            return false;
+        }
+
+        if skip_very_slow_test() {
+            return false;
+        }
+
+        // Boot with an interruption, catching asserts.
+        let interrupted_boot = |flash: &mut SimMultiFlash, counter: &mut i32| {
+            if torn {
+                c::boot_go_torn(flash, &self.areadesc, Some(counter), None, true)
+            } else {
+                c::boot_go(flash, &self.areadesc, Some(counter), None, true)
+            }
+        };
+
+        // Do the test upgrade, uninterrupted.
+        let mut flash = self.flash.clone();
+        if !c::boot_go(&mut flash, &self.areadesc, None, None, false).success_no_asserts() {
+            warn!("Failed the test upgrade");
+            return true;
+        }
+        if !self.verify_images(&flash, 0, 1) {
+            warn!("Image in the primary slot before revert is invalid");
+            return true;
+        }
+
+        // Count the flash operations of an uninterrupted revert.
+        let mut counter = 0;
+        let mut tmp = flash.clone();
+        if !c::boot_go(&mut tmp, &self.areadesc, Some(&mut counter), None,
+                       false).success_no_asserts() {
+            warn!("Failed the uninterrupted revert");
+            return true;
+        }
+        let revert_count = -counter;
+        info!("Revert flash operation count={}", revert_count);
+
+        let mut fails = 0;
+        for first in 1 ..= revert_count {
+            let mut flash1 = flash.clone();
+            let mut counter = first;
+            if !interrupted_boot(&mut flash1, &mut counter).interrupted() {
+                warn!("Revert should have stopped at {}", first);
+                fails += 1;
+                continue;
+            }
+
+            for second in 1 ..= SECOND_FAIL_WINDOW {
+                // Any remaining plain assert() aborts the test process
+                // rather than being caught, so log each case before it runs.
+                info!("Try revert interruptions at first={} second={}", first, second);
+                let mut flash2 = flash1.clone();
+                let mut counter = second;
+                let res = interrupted_boot(&mut flash2, &mut counter);
+                let resumed_to_end = !res.interrupted();
+
+                if resumed_to_end {
+                    if !res.success_no_asserts() {
+                        warn!("Resumed revert failed after first={} ({:?})",
+                              first, res);
+                        fails += 1;
+                        break;
+                    }
+                } else {
+                    let res = c::boot_go(&mut flash2, &self.areadesc, None, None,
+                                         true);
+                    if !res.success_no_asserts() {
+                        warn!("Boot failed after first={} second={} ({:?})",
+                              first, second, res);
+                        fails += 1;
+                        continue;
+                    }
+                }
+
+                if !self.verify_images(&flash2, 0, 0) {
+                    if resumed_to_end {
+                        warn!("Revert lost after first={}", first);
+                    } else {
+                        warn!("Revert lost after first={} second={}", first, second);
+                    }
+                    fails += 1;
+                }
+
+                // A larger second stop point would not be reached either.
+                if resumed_to_end {
+                    break;
+                }
+            }
+        }
+
+        if fails > 0 {
+            error!("{} revert double-interruption failures (torn={})", fails, torn);
+        }
+        fails > 0
+    }
+
     pub fn run_norevert(&self) -> bool {
         if Caps::OverwriteUpgrade.present() || !Caps::modifies_flash() {
             return false;
@@ -1153,6 +1399,294 @@ impl Images {
         }
 
         fails > 0
+    }
+
+    /// Boot with an upgrade staged while the key in the primary slot's
+    /// encryption TLV can't be unwrapped. The swap needs that key to
+    /// re-encrypt the primary image into the secondary slot, so it must
+    /// not start: the primary is booted as it is and no slot is changed.
+    pub fn run_primary_enc_key_fail(&self) -> bool {
+        if !Caps::modifies_flash() || !self.is_swap_upgrade() || !enc_present() {
+            return false;
+        }
+
+        let mut flash = self.flash.clone();
+        let mut fails = 0;
+
+        info!("Try upgrade with a corrupt key in the primary slot");
+
+        for image in &self.images {
+            corrupt_enc_tlv(&mut flash, &image.slots[0]);
+        }
+
+        let snapshot: Vec<(u8, Vec<u8>)> = flash.iter().map(|(&dev_id, dev)| {
+            let mut data = vec![0u8; dev.device_size()];
+            dev.read(0, &mut data).unwrap();
+            (dev_id, data)
+        }).collect();
+
+        if !c::boot_go(&mut flash, &self.areadesc, None, None, false).success_no_asserts() {
+            warn!("Failed to boot the primary slot");
+            fails += 1;
+        }
+
+        for (dev_id, before) in &snapshot {
+            let dev = flash.get(dev_id).unwrap();
+            let mut after = vec![0u8; dev.device_size()];
+            dev.read(0, &mut after).unwrap();
+            if before != &after {
+                warn!("Flash device {} was modified", dev_id);
+                fails += 1;
+            }
+        }
+
+        if fails > 0 {
+            error!("Expected the upgrade to be skipped with the flash untouched");
+        }
+
+        fails > 0
+    }
+
+    /// Run a swap while writes to part of a flash area fail: with
+    /// `in_scratch`, the scratch area, otherwise the primary slot, each
+    /// up to its trailer.  The boot must fail without
+    /// recording the failed step as done, so that once the fault is gone
+    /// the next boot completes the swap.
+    pub fn run_swap_write_fail(&self, in_scratch: bool) -> bool {
+        if !Caps::modifies_flash() || !self.is_swap_upgrade() ||
+            (in_scratch && !Caps::SwapUsingScratch.present()) {
+            return false;
+        }
+
+        let mut flash = self.flash.clone();
+        let mut fails = 0;
+
+        let (dev_id, off, len) = if in_scratch {
+            let (base, len, dev_id) = self.areadesc.find(FlashId::ImageScratch).unwrap();
+            let align = flash.get(&dev_id).unwrap().align();
+            let trailer_sz = c::boot_scratch_trailer_sz(align as u32) as usize;
+            (dev_id, base, (len - trailer_sz) & !(align - 1))
+        } else {
+            let slot = &self.images[0].slots[0];
+            let align = flash.get(&slot.dev_id).unwrap().align();
+            (slot.dev_id, slot.base_off, (slot.len - self.trailer_sz(align)) & !(align - 1))
+        };
+
+        info!("Try swap with writes failing at {:#x}-{:#x}", off, off + len);
+        flash.get_mut(&dev_id).unwrap().add_bad_region(off, len, 1.0).unwrap();
+
+        let result = c::boot_go(&mut flash, &self.areadesc, None, None, true);
+        if result.interrupted() || result.success() || result.asserts() != 0 {
+            warn!("Expected the first boot to fail cleanly: {:?}", result);
+            fails += 1;
+        }
+
+        flash.get_mut(&dev_id).unwrap().reset_bad_regions();
+
+        if !c::boot_go(&mut flash, &self.areadesc, None, None, false).success() {
+            warn!("Failed second boot");
+            fails += 1;
+        }
+
+        if !self.verify_images(&flash, 0, 1) {
+            warn!("Primary slot doesn't hold the upgrade");
+            fails += 1;
+        }
+        if !self.verify_images(&flash, 1, 0) {
+            warn!("Secondary slot doesn't hold the original image");
+            fails += 1;
+        }
+        if !self.verify_trailers(&flash, 0, BOOT_MAGIC_GOOD,
+                                 BOOT_FLAG_UNSET, BOOT_FLAG_SET) {
+            warn!("Mismatched trailer for the primary slot");
+            fails += 1;
+        }
+
+        if fails > 0 {
+            error!("Expected the swap to complete once the write fault is gone");
+        }
+
+        fails > 0
+    }
+
+    /// Run an overwrite-only upgrade while writes to the primary slot, up to
+    /// its trailer, fail.  The boot must fail and leave the upgrade in the
+    /// secondary slot, so that once the fault is gone the next boot
+    /// completes it.
+    pub fn run_overwrite_write_fail(&self) -> bool {
+        if !Caps::OverwriteUpgrade.present() || !Caps::modifies_flash() {
+            return false;
+        }
+
+        let mut flash = self.flash.clone();
+        let mut fails = 0;
+
+        let slot = &self.images[0].slots[0];
+        let dev = flash.get_mut(&slot.dev_id).unwrap();
+        let len = (slot.len - self.trailer_sz(dev.align())) & !(dev.align() - 1);
+        info!("Try overwrite with writes failing at {:#x}-{:#x}",
+              slot.base_off, slot.base_off + len);
+        dev.add_bad_region(slot.base_off, len, 1.0).unwrap();
+
+        let result = c::boot_go(&mut flash, &self.areadesc, None, None, true);
+        if result.interrupted() || result.success() || result.asserts() != 0 {
+            warn!("Expected the first boot to fail cleanly: {:?}", result);
+            fails += 1;
+        }
+
+        if !self.verify_images(&flash, 1, 1) {
+            warn!("Secondary slot no longer holds the upgrade");
+            fails += 1;
+        }
+
+        flash.get_mut(&slot.dev_id).unwrap().reset_bad_regions();
+
+        if !c::boot_go(&mut flash, &self.areadesc, None, None, false).success() {
+            warn!("Failed second boot");
+            fails += 1;
+        }
+
+        if !self.verify_images(&flash, 0, 1) {
+            warn!("Primary slot doesn't hold the upgrade");
+            fails += 1;
+        }
+
+        if fails > 0 {
+            error!("Expected the upgrade to complete once the write fault is gone");
+        }
+
+        fails > 0
+    }
+
+    /// Interrupt a swap, then leave a gap in the swap status, as a failed
+    /// status write followed by a later one would.  Without validation of
+    /// the primary slot, the bootloader can't tell whether the primary is
+    /// intact, so it must refuse to boot rather than resume from the
+    /// wrong step.
+    ///
+    /// swap-move keeps its move entries and its swap entries in two
+    /// regions of the status, each written in order from its start, so a
+    /// gap is planted in each: once while sectors are being moved, once
+    /// while they are being swapped.
+    pub fn run_status_gap(&self) -> bool {
+        if !Caps::modifies_flash() || Caps::ValidatePrimarySlot.present() {
+            return false;
+        }
+
+        if Caps::SwapUsingMove.present() {
+            let move_fails = self.try_status_gap(true);
+            let swap_fails = self.try_status_gap(false);
+            move_fails || swap_fails
+        } else if Caps::SwapUsingScratch.present() || Caps::SwapUsingOffset.present() {
+            self.try_status_gap(false)
+        } else {
+            false
+        }
+    }
+
+    /// One case of run_status_gap.  With `move_phase`, the gap is planted
+    /// among the move entries of swap-move, while no swap entry has been
+    /// written yet.  Otherwise it is planted among the swap entries.
+    /// Returns true on failure.
+    fn try_status_gap(&self, move_phase: bool) -> bool {
+        // Status entries per sector in swap-scratch, and so in the scratch
+        // area's trailer.  swap-move has as many per sector: one move
+        // entry, then two swap entries.
+        const BOOT_STATUS_STATE_COUNT: usize = 3;
+
+        let slot = &self.images[0].slots[0];
+        let total = self.total_count.unwrap();
+
+        // Sectors are moved at the start of a swap-move upgrade; past the
+        // halfway point, sectors are being swapped.
+        let stops = if move_phase { 1 .. total } else { total / 2 .. total };
+
+        // Find a point in the swap where the status region being written
+        // has at least one entry written, followed by two erased ones.
+        for stop in stops {
+            let mut flash = self.flash.clone();
+            let mut counter = stop;
+            if !c::boot_go(&mut flash, &self.areadesc, Some(&mut counter), None,
+                           false).interrupted() {
+                continue;
+            }
+
+            let (dev_id, status_off, write_sz, entries, region) =
+                if Caps::SwapUsingScratch.present() {
+                    let (scratch_base, scratch_len, scratch_dev) =
+                        self.areadesc.find(FlashId::ImageScratch).unwrap();
+                    let write_sz = flash.get(&slot.dev_id).unwrap().align()
+                        .max(flash.get(&scratch_dev).unwrap().align());
+
+                    // The status is in the scratch area while that has a
+                    // valid trailer, and in the primary slot otherwise.
+                    let mut scratch_magic = vec![0u8; MAGIC.len()];
+                    flash.get(&scratch_dev).unwrap()
+                        .read(scratch_base + scratch_len - MAGIC.len(), &mut scratch_magic)
+                        .unwrap();
+                    let (dev_id, status_off, entries) = if scratch_magic == MAGIC {
+                        let trailer_sz = c::boot_scratch_trailer_sz(write_sz as u32) as usize;
+                        (scratch_dev, scratch_base + scratch_len - trailer_sz,
+                         BOOT_STATUS_STATE_COUNT)
+                    } else {
+                        (slot.dev_id, slot.base_off + slot.len - self.trailer_sz(write_sz),
+                         self.status_sz(write_sz) / write_sz)
+                    };
+                    (dev_id, status_off, write_sz, entries, 0 .. entries)
+                } else {
+                    // swap-move and swap-offset keep the status in the
+                    // primary slot's trailer.
+                    let write_sz = flash.get(&slot.dev_id).unwrap().align();
+                    let entries = self.status_sz(write_sz) / write_sz;
+                    let region = if Caps::SwapUsingMove.present() {
+                        let move_entries = entries / BOOT_STATUS_STATE_COUNT;
+                        if move_phase { 0 .. move_entries } else { move_entries .. entries }
+                    } else {
+                        0 .. entries
+                    };
+                    (slot.dev_id, slot.base_off + slot.len - self.trailer_sz(write_sz),
+                     write_sz, entries, region)
+                };
+
+            let dev = flash.get_mut(&dev_id).unwrap();
+            let erased = dev.erased_val();
+
+            let mut status = vec![0u8; entries * write_sz];
+            dev.read(status_off, &mut status).unwrap();
+            let is_erased = |i: usize| status[i * write_sz] == erased;
+
+            // The region must be the one being written: nothing after it.
+            if !(region.end .. entries).all(is_erased) {
+                continue;
+            }
+
+            // Leading erased entries are not a gap; look for one after the
+            // first written entry.
+            let first_written = match region.clone().find(|&i| !is_erased(i)) {
+                Some(i) => i,
+                None => continue,
+            };
+            let first_erased = match (first_written .. region.end).find(|&i| is_erased(i)) {
+                Some(i) if i + 1 < region.end => i,
+                _ => continue,
+            };
+
+            info!("Stopped at {} of {} ({} phase); writing status entry {} after a gap",
+                  stop, total, if move_phase { "move" } else { "swap" }, first_erased + 1);
+            let entry = vec![0x01; write_sz];
+            dev.write(status_off + (first_erased + 1) * write_sz, &entry).unwrap();
+
+            let result = c::boot_go(&mut flash, &self.areadesc, None, None, true);
+            if result.interrupted() || result.success() || result.asserts() != 0 {
+                error!("Expected a clean boot failure with a gap in the status: {:?}",
+                       result);
+                return true;
+            }
+            return false;
+        }
+
+        error!("No interruption point left room for a gap in the status");
+        true
     }
 
     /// Boot with an upgrade staged on a device whose reported sector
@@ -2059,6 +2593,9 @@ enum ImageSize {
     Largest,
     /// Make the image quite larger than it can be for the partition/device/
     Oversized,
+    /// Make the image, including header and TLVs, end on the sector boundary
+    /// before the end of the largest possible image.
+    SectorAligned,
 }
 
 /// The sector size the bootloader operates on for `dev`: the logical
@@ -2281,6 +2818,17 @@ fn install_image_with_key(
                                                             HDR_SIZE, tlv.as_ref());
             largest_img_sz + dev.align()
         }
+        ImageSize::SectorAligned => {
+            let largest_img_sz = compute_largest_image_size(dev, areadesc, slots,
+                                                            HDR_SIZE, tlv.as_ref());
+            let tlv_len = tlv.estimate_size();
+            let sector_sz = boot_sector_size(dev);
+            let total = HDR_SIZE + largest_img_sz + tlv_len - 1;
+            // No sector aligned size fits when the sector is larger than the
+            // image; use the largest image size.
+            (total - total % sector_sz).checked_sub(HDR_SIZE + tlv_len)
+                .unwrap_or(largest_img_sz)
+        }
     };
 
     // Generate a boot header.  Note that the size doesn't include the header.
@@ -2494,13 +3042,64 @@ fn make_tlv(signing_key: SigningKey) -> TlvGen {
     tlv.with_signing_key(signing_key)
 }
 
+/// Are images built encrypted?
+fn enc_present() -> bool {
+    Caps::EncRsa.present() || Caps::EncKw.present() ||
+        Caps::EncEc256.present() || Caps::EncX25519.present()
+}
+
+/// Flip the last byte of the encryption TLV of the image in `slot`, so
+/// that its key can no longer be unwrapped.  The TLV is not covered by the
+/// signature, so the image itself still validates.
+fn corrupt_enc_tlv(flash: &mut SimMultiFlash, slot: &SlotInfo) {
+    const TLV_INFO_MAGIC: u16 = 0x6907;
+    const TLV_PROT_INFO_MAGIC: u16 = 0x6908;
+    let enc_kinds = [TlvKinds::ENCRSA2048 as u16, TlvKinds::ENCKW as u16,
+                     TlvKinds::ENCEC256 as u16, TlvKinds::ENCX25519 as u16];
+
+    let dev = flash.get_mut(&slot.dev_id).unwrap();
+    let base = slot.base_off;
+    let mut img = vec![0u8; slot.len];
+    dev.read(base, &mut img).unwrap();
+
+    let le16 = |b: &[u8], off: usize| u16::from_le_bytes([b[off], b[off + 1]]);
+    let hdr_size = le16(&img, 8) as usize;
+    let img_size = u32::from_le_bytes([img[12], img[13], img[14], img[15]]) as usize;
+
+    let mut off = hdr_size + img_size;
+    if le16(&img, off) == TLV_PROT_INFO_MAGIC {
+        off += le16(&img, off + 2) as usize;
+    }
+    assert_eq!(le16(&img, off), TLV_INFO_MAGIC, "No TLV area found");
+    let end = off + le16(&img, off + 2) as usize;
+    off += 4;
+
+    while off < end {
+        let kind = le16(&img, off);
+        let len = le16(&img, off + 2) as usize;
+        if enc_kinds.contains(&kind) {
+            let target = off + 4 + len - 1;
+            let align = dev.align();
+            let chunk = target & !(align - 1);
+            img[target] ^= 0xff;
+
+            // Rewrite the aligned chunk in place.
+            dev.set_verify_writes(false);
+            dev.write(base + chunk, &img[chunk .. chunk + align]).unwrap();
+            dev.set_verify_writes(true);
+            return;
+        }
+        off += 4 + len;
+    }
+
+    panic!("No encryption TLV found");
+}
+
 impl ImageData {
     /// Find the image contents for the given slot.  This assumes that slot 0
     /// is unencrypted, and slot 1 is encrypted.
     fn find(&self, slot: usize) -> &Vec<u8> {
-        let encrypted = Caps::EncRsa.present() || Caps::EncKw.present() ||
-            Caps::EncEc256.present() || Caps::EncX25519.present();
-        match (encrypted, slot) {
+        match (enc_present(), slot) {
             (false, _) => &self.plain,
             (true, 0) => &self.plain,
             (true, 1) => self.cipher.as_ref().expect("Invalid image"),
@@ -2713,7 +3312,7 @@ pub struct SlotInfo {
     pub dev_id: u8,
 }
 
-#[cfg(all(not(feature = "max-align-16"), not(feature = "max-align-32")))]
+#[cfg(all(not(feature = "max-align-16"), not(feature = "max-align-32"), not(feature = "max-align-64"), not(feature = "max-align-128")))]
 const MAGIC: &[u8] = &[0x77, 0xc2, 0x95, 0xf3,
                        0x60, 0xd2, 0xef, 0x7f,
                        0x35, 0x52, 0x50, 0x0f,
@@ -2727,6 +3326,18 @@ const MAGIC: &[u8] = &[0x10, 0x00, 0x2d, 0xe1,
 
 #[cfg(feature = "max-align-32")]
 const MAGIC: &[u8] = &[0x20, 0x00, 0x2d, 0xe1,
+                       0x5d, 0x29, 0x41, 0x0b,
+                       0x8d, 0x77, 0x67, 0x9c,
+                       0x11, 0x0f, 0x1f, 0x8a];
+
+#[cfg(feature = "max-align-64")]
+const MAGIC: &[u8] = &[0x40, 0x00, 0x2d, 0xe1,
+                       0x5d, 0x29, 0x41, 0x0b,
+                       0x8d, 0x77, 0x67, 0x9c,
+                       0x11, 0x0f, 0x1f, 0x8a];
+
+#[cfg(feature = "max-align-128")]
+const MAGIC: &[u8] = &[0x80, 0x00, 0x2d, 0xe1,
                        0x5d, 0x29, 0x41, 0x0b,
                        0x8d, 0x77, 0x67, 0x9c,
                        0x11, 0x0f, 0x1f, 0x8a];
@@ -2808,7 +3419,7 @@ pub fn show_sizes() {
     }
 }
 
-#[cfg(all(not(feature = "max-align-16"), not(feature = "max-align-32")))]
+#[cfg(all(not(feature = "max-align-16"), not(feature = "max-align-32"),not(feature = "max-align-64"), not(feature = "max-align-128")))]
 fn test_alignments() -> &'static [usize] {
     &[1, 2, 4, 8]
 }
@@ -2823,13 +3434,23 @@ fn test_alignments() -> &'static [usize] {
     &[32]
 }
 
-/// For testing, some of the tests are quite slow. This will query for an
-/// environment variable `MCUBOOT_SKIP_SLOW_TESTS`, which can be set to avoid
-/// running these tests.
+#[cfg(feature = "max-align-64")]
+fn test_alignments() -> &'static [usize] {
+    &[64]
+}
+
+#[cfg(feature = "max-align-128")]
+fn test_alignments() -> &'static [usize] {
+    &[128]
+}
+/// For testing, some of the tests are quite slow. These are skipped unless
+/// the environment variable `MCUBOOT_RUN_SLOW_TESTS` is set.
 fn skip_slow_test() -> bool {
-    if let Ok(_) = std::env::var("MCUBOOT_SKIP_SLOW_TESTS") {
-        true
-    } else {
-        false
-    }
+    std::env::var_os("MCUBOOT_RUN_SLOW_TESTS").is_none()
+}
+/// For testing, some of the tests are incredibly slow, causing the 6 hour
+/// github CI timeout to expire before completion. These are skipped unless
+/// the environment variable `MCUBOOT_RUN_VERY_SLOW_TESTS` is set.
+fn skip_very_slow_test() -> bool {
+    std::env::var_os("MCUBOOT_RUN_VERY_SLOW_TESTS").is_none()
 }

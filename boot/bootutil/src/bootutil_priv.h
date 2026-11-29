@@ -50,6 +50,17 @@ extern "C" {
 
 struct flash_area;
 
+/*
+ * The bootstrap check validates the primary slot when no swap is pending, and
+ * MCUBOOT_VALIDATE_PRIMARY_SLOT validates it again before booting; nothing
+ * writes the slot in between, so the second check can be skipped. With fault
+ * injection hardening it is kept: it is the check right before the jump.
+ */
+#if defined(MCUBOOT_BOOTSTRAP) && defined(MCUBOOT_VALIDATE_PRIMARY_SLOT) && \
+    defined(MCUBOOT_FIH_PROFILE_OFF)
+#define BOOT_BOOTSTRAP_VALIDATE_PRIMARY_ONCE
+#endif
+
 #if defined(MCUBOOT_LOGICAL_SECTOR_SIZE) && MCUBOOT_LOGICAL_SECTOR_SIZE != 0
 /* Logical sector offsets are rounded with ALIGN_DOWN(), and the Zephyr
  * flash_area_get_sector() used when verification is disabled masks with
@@ -141,12 +152,14 @@ struct boot_status {
     uint8_t  use_scratch;   /* Are status bytes ever written to scratch? */
     uint8_t  swap_type;     /* The type of swap in effect */
     uint32_t swap_size;     /* Total size of swapped image */
+
     #ifdef MCUBOOT_ENC_IMAGES
     uint8_t enckey[BOOT_NUM_SLOTS][BOOT_ENC_KEY_ALIGN_SIZE];
-    #if MCUBOOT_SWAP_SAVE_ENCTLV
+    #ifdef MCUBOOT_SWAP_SAVE_ENCTLV
     uint8_t enctlv[BOOT_NUM_SLOTS][BOOT_ENC_TLV_ALIGN_SIZE];
     #endif
     #endif
+
     int source;             /* Which slot contains swap status metadata */
 };
 
@@ -264,7 +277,7 @@ struct boot_loader_state {
         #endif
     } imgs[BOOT_IMAGE_NUMBER][BOOT_NUM_SLOTS];
 
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     struct {
         const struct flash_area* area;
         #if !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || MCUBOOT_LOGICAL_SECTOR_SIZE == 0
@@ -276,6 +289,11 @@ struct boot_loader_state {
 
     uint8_t  swap_type[BOOT_IMAGE_NUMBER];
     uint32_t write_sz[BOOT_IMAGE_NUMBER];
+
+    #ifdef BOOT_BOOTSTRAP_VALIDATE_PRIMARY_ONCE
+    /* The bootstrap check already validated the primary slot in this boot. */
+    bool primary_validated[BOOT_IMAGE_NUMBER];
+    #endif
 
     #if defined(MCUBOOT_SWAP_USING_OFFSET)
     uint32_t secondary_offset[BOOT_IMAGE_NUMBER];
@@ -316,9 +334,9 @@ struct boot_loader_state {
 struct boot_sector_buffer {
     boot_sector_t primary[BOOT_IMAGE_NUMBER][BOOT_MAX_IMG_SECTORS];
     boot_sector_t secondary[BOOT_IMAGE_NUMBER][BOOT_MAX_IMG_SECTORS];
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     boot_sector_t scratch[BOOT_MAX_IMG_SECTORS];
-#endif
+    #endif
 };
 
 /* The function is intended for verification of message hash against

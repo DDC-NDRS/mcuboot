@@ -47,7 +47,7 @@ int boot_status_fails = 0;
 #define BOOT_STATUS_ASSERT(x) ASSERT(x)
 #endif
 
-#if MCUBOOT_SWAP_USING_SCRATCH
+#ifdef MCUBOOT_SWAP_USING_SCRATCH
 /**
  * Finds the first sector of a given slot that holds image trailer data.
  *
@@ -175,6 +175,29 @@ static size_t app_max_size_adjust_to_trailer(struct boot_loader_state *state, si
 
     return slot_trailer_off - trailer_padding;
 }
+
+bool
+swap_size_valid(struct boot_loader_state* state, uint32_t swap_size) {
+    size_t trailer_sz = boot_trailer_sz(BOOT_WRITE_SZ(state));
+    uint32_t trailer_sector_primary_end_off;
+    uint32_t trailer_sector_secondary_end_off;
+
+    /* A swap can cover the first sector holding part of the trailer, which is
+     * swapped through the scratch area, but no sector after it. As in
+     * app_max_size_adjust_to_trailer(), the larger of the two end offsets is
+     * the sector boundary common to both slots.
+     */
+    trailer_sector_primary_end_off =
+        get_first_trailer_sector_end_off(state, BOOT_SLOT_PRIMARY, trailer_sz);
+    trailer_sector_secondary_end_off =
+        get_first_trailer_sector_end_off(state, BOOT_SLOT_SECONDARY, trailer_sz);
+
+    if (trailer_sector_primary_end_off > trailer_sector_secondary_end_off) {
+        return (swap_size <= trailer_sector_primary_end_off);
+    }
+
+    return (swap_size <= trailer_sector_secondary_end_off);
+}
 #endif /* MCUBOOT_SWAP_USING_SCRATCH */
 
 #if !defined(MCUBOOT_DIRECT_XIP) && !defined(MCUBOOT_RAM_LOAD)
@@ -236,7 +259,7 @@ int swap_read_status_bytes(const struct flash_area* fap,
         /* With validation of the primary slot disabled, there is no way
          * to be sure the swapped primary slot is OK, so abort!
          */
-        assert(0);
+        return BOOT_EBADSTATUS;
         #endif
     }
 
@@ -473,7 +496,7 @@ static struct boot_status_table const boot_status_tables[] = {
  */
 int swap_status_source(struct boot_loader_state* state) {
     struct boot_status_table const* table;
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     struct boot_swap_state state_scratch;
     #endif
     struct boot_swap_state state_primary_slot;
@@ -487,22 +510,26 @@ int swap_status_source(struct boot_loader_state* state) {
     #endif
 
     memset(&state_primary_slot, 0, sizeof(struct boot_swap_state));
-#if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     memset(&state_scratch, 0, sizeof(struct boot_swap_state));
-#endif
+    #endif
 
     image_index = BOOT_CURR_IMG(state);
     rc = boot_read_swap_state(state->imgs[image_index][BOOT_SLOT_PRIMARY].area,
                               &state_primary_slot);
-    assert(rc == 0);
+    if (rc != 0) {
+        return BOOT_STATUS_SOURCE_ERROR;
+    }
 
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     rc = boot_read_swap_state(state->scratch.area, &state_scratch);
-    assert(rc == 0);
+    if (rc != 0) {
+        return BOOT_STATUS_SOURCE_ERROR;
+    }
     #endif
 
     BOOT_LOG_SWAP_STATE("Primary image", &state_primary_slot);
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     BOOT_LOG_SWAP_STATE("Scratch", &state_scratch);
     #endif
 
@@ -511,7 +538,7 @@ int swap_status_source(struct boot_loader_state* state) {
 
         if (boot_magic_compatible_check(table->bst_magic_primary_slot,
                                         state_primary_slot.magic) &&
-            #if MCUBOOT_SWAP_USING_SCRATCH
+            #ifdef MCUBOOT_SWAP_USING_SCRATCH
             boot_magic_compatible_check(table->bst_magic_scratch,
                                         state_scratch.magic) &&
             #endif
@@ -519,7 +546,7 @@ int swap_status_source(struct boot_loader_state* state) {
              (table->bst_copy_done_primary_slot == state_primary_slot.copy_done))) {
             source = table->bst_status_source;
 
-            #if (BOOT_IMAGE_NUMBER > 1) && MCUBOOT_SWAP_USING_SCRATCH
+            #if (BOOT_IMAGE_NUMBER > 1) && defined(MCUBOOT_SWAP_USING_SCRATCH)
             /* In case of multi-image boot it can happen that if boot status
              * info is found on scratch area then it does not belong to the
              * currently examined image.
@@ -681,8 +708,9 @@ find_swap_count(const struct boot_loader_state *state, uint32_t copy_size)
  *
  * @return 0 on success; nonzero on failure.
  */
-static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* state,
-                              struct boot_status* bs) {
+static int
+boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* state,
+                  struct boot_status* bs) {
     const struct flash_area* fap_primary_slot;
     const struct flash_area* fap_secondary_slot;
     const struct flash_area* fap_scratch;
@@ -699,13 +727,13 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
     image_index = BOOT_CURR_IMG(state);
 
     fap_primary_slot = BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY);
-    assert(fap_primary_slot != NULL);
+    ASSERT(fap_primary_slot != NULL);
 
     fap_secondary_slot = BOOT_IMG_AREA(state, BOOT_SLOT_SECONDARY);
-    assert(fap_secondary_slot != NULL);
+    ASSERT(fap_secondary_slot != NULL);
 
     fap_scratch = state->scratch.area;
-    assert(fap_scratch != NULL);
+    ASSERT(fap_scratch != NULL);
 
     /* Calculate offset from start of image area. */
     img_off = boot_img_sector_off(state, BOOT_SLOT_PRIMARY, idx);
@@ -752,7 +780,9 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
     if (bs->state == BOOT_STATUS_STATE_0) {
         BOOT_LOG_DBG("erasing scratch area");
         rc = boot_erase_region(fap_scratch, 0, flash_area_get_size(fap_scratch), false);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
 
         if (bs->idx == BOOT_STATUS_IDX_0) {
             /* Write a trailer to the scratch area, even if we don't need the
@@ -760,7 +790,9 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
              * `swap-type` while we erase the primary trailer.
              */
             rc = swap_status_init(state, fap_scratch, bs);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
             if (!bs->use_scratch) {
                 /* Prepare the primary status area... here it is known that the
@@ -768,21 +800,29 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
                  * to erase.
                  */
                 rc = swap_scramble_trailer_sectors(state, fap_primary_slot);
-                assert(rc == 0);
+                if (rc != 0) {
+                    return rc;
+                }
 
                 rc = swap_status_init(state, fap_primary_slot, bs);
-                assert(rc == 0);
+                if (rc != 0) {
+                    return rc;
+                }
 
                 /* Erase the temporary trailer from the scratch area. */
                 rc = boot_erase_region(fap_scratch, 0,
                                        flash_area_get_size(fap_scratch), false);
-                assert(rc == 0);
+                if (rc != 0) {
+                    return rc;
+                }
             }
         }
 
         rc = boot_copy_region(state, fap_secondary_slot, fap_scratch,
                               img_off, 0, copy_sz);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
 
         rc = boot_write_status(state, bs);
         bs->state = BOOT_STATUS_STATE_1;
@@ -800,7 +840,9 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
              * img_off + sz) might not erase the entire trailer.
               */
             rc = swap_scramble_trailer_sectors(state, fap_secondary_slot);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
             if (bs->use_scratch) {
                 /* If the area being swapped contains the trailer or part of it, ensure the
@@ -818,12 +860,16 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
 
         if (erase_sz > 0) {
             rc = boot_erase_region(fap_secondary_slot, img_off, erase_sz, false);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         rc = boot_copy_region(state, fap_primary_slot, fap_secondary_slot,
                               img_off, img_off, copy_sz);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
 
         rc = boot_write_status(state, bs);
         bs->state = BOOT_STATUS_STATE_2;
@@ -840,7 +886,9 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
              * img_off + sz) range when the trailer spreads across multiple sectors.
              */
             rc = swap_scramble_trailer_sectors(state, fap_primary_slot);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
             /* Ensure the sector(s) containing the beginning of the trailer won't be erased twice */
             uint32_t trailer_sector_off =
@@ -851,7 +899,9 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
 
         if (erase_sz > 0) {
             rc = boot_erase_region(fap_primary_slot, img_off, erase_sz, false);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         /* NOTE: If this is the final sector, we exclude the image trailer from
@@ -859,7 +909,9 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
          */
         rc = boot_copy_region(state, fap_scratch, fap_primary_slot,
                               0, img_off, copy_sz);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
 
         if (bs->use_scratch) {
             scratch_trailer_off = boot_status_off(fap_scratch);
@@ -872,28 +924,41 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
 
             memset(&swap_state, 0, sizeof(struct boot_swap_state));
             rc = boot_read_swap_state(fap_scratch, &swap_state);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
             if (swap_state.image_ok == BOOT_FLAG_SET) {
                 rc = boot_write_image_ok(fap_primary_slot);
-                assert(rc == 0);
+                if (rc != 0) {
+                    return rc;
+                }
             }
 
             if (swap_state.swap_type != BOOT_SWAP_TYPE_NONE) {
                 rc = boot_write_swap_info(fap_primary_slot,
                                           swap_state.swap_type, image_index);
-                assert(rc == 0);
+                if (rc != 0) {
+                    return rc;
+                }
             }
 
             rc = boot_write_swap_size(fap_primary_slot, bs->swap_size);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
 
             #ifdef MCUBOOT_ENC_IMAGES
             rc = boot_write_enc_keys(fap_primary_slot, bs);
+            if (rc != 0) {
+                return rc;
+            }
             #endif
 
             rc = boot_write_magic(fap_primary_slot);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         /* If we wrote a trailer to the scratch area, erase it after we persist
@@ -916,17 +981,23 @@ static void boot_swap_sectors(int idx, uint32_t sz, struct boot_loader_state* st
             * primary slot, causing a corrupt unbootable image
             */
             rc = boot_scramble_region(fap_scratch, 0, flash_area_get_size(fap_scratch), true);
-            assert(rc == 0);
+            if (rc != 0) {
+                return rc;
+            }
         }
     }
+
+    return 0;
 }
 
-void swap_run(struct boot_loader_state* state, struct boot_status* bs,
-              uint32_t copy_size) {
+int
+swap_run(struct boot_loader_state* state, struct boot_status* bs,
+         uint32_t copy_size) {
     uint32_t sz;
     int first_sector_idx;
     int last_sector_idx;
     uint32_t swap_idx;
+    int rc;
 
     BOOT_LOG_INF("Starting swap using scratch algorithm.");
 
@@ -936,17 +1007,21 @@ void swap_run(struct boot_loader_state* state, struct boot_status* bs,
     while (last_sector_idx >= 0) {
         sz = boot_copy_sz(state, last_sector_idx, &first_sector_idx);
         if (swap_idx >= (bs->idx - BOOT_STATUS_IDX_0)) {
-            boot_swap_sectors(first_sector_idx, sz, state, bs);
+            rc = boot_swap_sectors(first_sector_idx, sz, state, bs);
+            if (rc != 0) {
+                return rc;
+            }
         }
 
         last_sector_idx = first_sector_idx - 1;
         swap_idx++;
     }
+
+    return 0;
 }
 #endif /* !MCUBOOT_OVERWRITE_ONLY */
 
-int app_max_size(struct boot_loader_state *state)
-{
+uint32_t app_max_size(struct boot_loader_state* state) {
     size_t num_sectors_primary;
     size_t num_sectors_secondary;
     size_t sz0, sz1;
@@ -1034,7 +1109,7 @@ int app_max_size(struct boot_loader_state *state)
     #endif
 }
 #else
-int app_max_size(struct boot_loader_state* state) {
+uint32_t app_max_size(struct boot_loader_state* state) {
     const struct flash_area *fap = NULL;
     uint32_t active_slot;
     int primary_sz;
@@ -1043,7 +1118,7 @@ int app_max_size(struct boot_loader_state* state) {
     active_slot = state->slot_usage[BOOT_CURR_IMG(state)].active_slot;
 
     fap = BOOT_IMG_AREA(state, active_slot);
-    assert(fap != NULL);
+    ASSERT(fap != NULL);
     primary_sz = flash_area_get_size(fap);
 
     if (active_slot == BOOT_SLOT_PRIMARY) {
@@ -1054,7 +1129,7 @@ int app_max_size(struct boot_loader_state* state) {
     }
 
     fap = BOOT_IMG_AREA(state, active_slot);
-    assert(fap != NULL);
+    ASSERT(fap != NULL);
     secondary_sz = flash_area_get_size(fap);
 
     return (secondary_sz < primary_sz ? secondary_sz : primary_sz);
@@ -1091,7 +1166,7 @@ boot_read_image_header(struct boot_loader_state *state, int slot,
     if (bs && !boot_status_is_reset(bs)) {
         fap = boot_find_status(state, BOOT_CURR_IMG(state));
 
-        if (rc != 0) {
+        if (fap == NULL) {
             rc = BOOT_EFLASH;
             goto done;
         }
@@ -1103,22 +1178,32 @@ boot_read_image_header(struct boot_loader_state *state, int slot,
             goto done;
         }
 
+        /* Check to see if something has manipulated or corrupted the swap status area */
+        if (!swap_size_valid(state, swap_size)) {
+            BOOT_LOG_ERR("Swap size value: %" PRIu32 " larger than max image size: %" PRIu32,
+                         swap_size, app_max_size(state));
+            rc = BOOT_EBADSTATUS;
+            goto done;
+        }
+
         swap_count = find_swap_count(state, swap_size);
 
-        if (bs->idx - BOOT_STATUS_IDX_0 >= swap_count) {
+        if ((bs->idx - BOOT_STATUS_IDX_0) >= swap_count) {
             /* If all segments have been swapped, the header is located in the other slot */
             hdr_slot = (slot == BOOT_SLOT_PRIMARY) ? BOOT_SLOT_SECONDARY : BOOT_SLOT_PRIMARY;
-        } else if (bs->idx - BOOT_STATUS_IDX_0 == swap_count - 1) {
+        }
+        else if ((bs->idx - BOOT_STATUS_IDX_0) == (swap_count - 1)) {
             /* If the last swap operation is in progress, the headers are currently being swapped
              * since the first segment of each slot is the last to be processed.
              */
 
-            if (slot == BOOT_SLOT_SECONDARY && bs->state >= BOOT_STATUS_STATE_1) {
+            if ((slot == BOOT_SLOT_SECONDARY) && (bs->state >= BOOT_STATUS_STATE_1)) {
                 /* After BOOT_STATUS_STATE_1, the secondary image's header has been moved to the
                  * scratch area.
                  */
                 hdr_slot = BOOT_NUM_SLOTS;
-            } else if (slot == BOOT_SLOT_PRIMARY && bs->state >= BOOT_STATUS_STATE_2) {
+            }
+            else if ((slot == BOOT_SLOT_PRIMARY) && (bs->state >= BOOT_STATUS_STATE_2)) {
                 /* After BOOT_STATUS_STATE_2, the primary image's header has been moved to the
                  * secondary slot.
                  */
@@ -1129,13 +1214,14 @@ boot_read_image_header(struct boot_loader_state *state, int slot,
 
     if (hdr_slot == BOOT_NUM_SLOTS) {
         fap = state->scratch.area;
-    } else {
+    }
+    else {
         fap = BOOT_IMG_AREA(state, hdr_slot);
     }
-#else
+    #else
     fap = BOOT_IMG_AREA(state, hdr_slot);
-#endif
-    assert(fap != NULL);
+    #endif
+    ASSERT(fap != NULL);
 
     rc = flash_area_read(fap, 0, out_hdr, sizeof *out_hdr);
 
@@ -1144,7 +1230,7 @@ boot_read_image_header(struct boot_loader_state *state, int slot,
         goto done;
     }
 
-done:
+done :
     return rc;
 }
 

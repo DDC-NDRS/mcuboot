@@ -1138,6 +1138,18 @@ static off_t erase_range(const struct flash_area* fap, off_t start, off_t end) {
 #endif
 
 /*
+ * Size of the buffer used to pad the last, unaligned, part of an upload to
+ * the flash write alignment; this bounds the write alignment supported.
+ */
+#if defined(MCUBOOT_SERIAL_UNALIGNED_BUFFER_SIZE) && MCUBOOT_SERIAL_UNALIGNED_BUFFER_SIZE > 0
+#define BOOT_SERIAL_TAIL_BUFFER_SIZE        \
+    (MCUBOOT_SERIAL_UNALIGNED_BUFFER_SIZE > BOOT_MAX_ALIGN ? \
+     MCUBOOT_SERIAL_UNALIGNED_BUFFER_SIZE : BOOT_MAX_ALIGN)
+#else
+#define BOOT_SERIAL_TAIL_BUFFER_SIZE BOOT_MAX_ALIGN
+#endif
+
+/*
  * Image upload request.
  */
 static void
@@ -1149,6 +1161,7 @@ bs_upload(char* buf, int len) {
     size_t img_chunk_off = SIZE_MAX;    /* Offset of image chunk within image  */
     size_t rem_bytes;                   /* Reminder bytes after aligning chunk write to
                                          * to flash alignment */
+    size_t align;                       /* Write alignment of the target flash area */
     uint32_t img_num_tmp = UINT_MAX;    /* Temp variable for image number */
     static uint32_t img_num = 0;
     size_t img_size_tmp = SIZE_MAX;     /* Temp variable for image size */
@@ -1221,7 +1234,7 @@ bs_upload(char* buf, int len) {
     }
 
     #if !defined(MCUBOOT_SERIAL_DIRECT_IMAGE_UPLOAD)
-    if (img_num > BOOT_IMAGE_NUMBER) {
+    if (img_num >= BOOT_IMAGE_NUMBER) {
         rc = MGMT_ERR_ENOENT;
         goto out;
     }
@@ -1231,6 +1244,13 @@ bs_upload(char* buf, int len) {
     rc = flash_area_open(flash_area_id_from_direct_image(img_num), &fap);
     #endif
     if (rc) {
+        rc = MGMT_ERR_EINVAL;
+        goto out;
+    }
+
+    /* The last chunk is padded to the write alignment in a fixed size buffer */
+    align = flash_area_align(fap);
+    if ((align == 0) || (align > BOOT_SERIAL_TAIL_BUFFER_SIZE)) {
         rc = MGMT_ERR_EINVAL;
         goto out;
     }
@@ -1298,6 +1318,8 @@ bs_upload(char* buf, int len) {
         #endif
 
         img_size = img_size_tmp;
+        BOOT_LOG_INF("Upload started: %u bytes, image %u",
+                     (unsigned int)img_size, (unsigned int)img_num);
 
         #if defined(MCUBOOT_SWAP_USING_OFFSET) && defined(MCUBOOT_SERIAL_DIRECT_IMAGE_UPLOAD)
         if (img_num > 0 &&
@@ -1364,7 +1386,7 @@ bs_upload(char* buf, int len) {
      * new buffer by responding with request for offset after the last aligned
      * write.
      */
-    rem_bytes = img_chunk_len % flash_area_align(fap);
+    rem_bytes = img_chunk_len % align;
     img_chunk_len -= rem_bytes;
 
     if (curr_off + img_chunk_len + rem_bytes < img_size) {
@@ -1374,13 +1396,13 @@ bs_upload(char* buf, int len) {
     BOOT_LOG_DBG("Writing at 0x%x until 0x%x", curr_off, curr_off + (uint32_t)img_chunk_len);
     /* Write flash aligned chunk, note that img_chunk_len now holds aligned length */
     #if defined(MCUBOOT_SERIAL_UNALIGNED_BUFFER_SIZE) && (MCUBOOT_SERIAL_UNALIGNED_BUFFER_SIZE > 0)
-    if ((flash_area_align(fap) > 1) &&
-        (((size_t)img_chunk) & (flash_area_align(fap) - 1)) != 0) {
+    if ((align > 1) &&
+        (((size_t)img_chunk) & (align - 1)) != 0) {
         /* Buffer address incompatible with write address, use buffer to write */
         size_t write_size = MCUBOOT_SERIAL_UNALIGNED_BUFFER_SIZE;
         uint8_t wbs_aligned[MCUBOOT_SERIAL_UNALIGNED_BUFFER_SIZE];
 
-        while (img_chunk_len >= flash_area_align(fap)) {
+        while (img_chunk_len >= align) {
             if (write_size > img_chunk_len) {
                 write_size = img_chunk_len;
             }
@@ -1423,17 +1445,17 @@ bs_upload(char* buf, int len) {
          * part, in the img_chunk_len - rem_bytes count bytes, has already been
          * written by the above write, so we are left with the rem_bytes.
          */
-        uint8_t wbs_aligned[BOOT_MAX_ALIGN];
+        uint8_t wbs_aligned[BOOT_SERIAL_TAIL_BUFFER_SIZE];
 
         memset(wbs_aligned, flash_area_erased_val(fap), sizeof(wbs_aligned));
         memcpy(wbs_aligned, img_chunk + img_chunk_len, rem_bytes);
 
         #ifdef MCUBOOT_SWAP_USING_OFFSET
         rc = flash_area_write(fap, curr_off + img_chunk_len + start_off, wbs_aligned,
-                              flash_area_align(fap));
+                              align);
         #else
         rc = flash_area_write(fap, curr_off + img_chunk_len, wbs_aligned,
-                              flash_area_align(fap));
+                              align);
         #endif
     }
 
@@ -1441,11 +1463,13 @@ bs_upload(char* buf, int len) {
         curr_off += img_chunk_len + rem_bytes;
         if (curr_off == img_size) {
             #if defined(MCUBOOT_ERASE_PROGRESSIVELY) && defined(BOOT_IMAGE_HAS_STATUS_FIELDS)
-            /* Assure that sector for image trailer was erased. */
-            /* Check whether it was erased during previous upload. */
+            /* Assure that sector for image trailer was erased. If the image
+             * reached that sector, it was erased before the chunk was written
+             * there: erasing it again would wipe the end of the image.
+             */
             off_t start = flash_sector_get_off(&status_sector);
 
-            if (erase_range(fap, start, start) < 0) {
+            if ((start >= not_yet_erased) && erase_range(fap, start, start) < 0) {
                 rc = MGMT_ERR_EUNKNOWN;
                 goto out;
             }
@@ -1457,14 +1481,17 @@ bs_upload(char* buf, int len) {
                 BOOT_LOG_ERR("Error %d post upload hook", rc);
                 goto out;
             }
+
+            BOOT_LOG_INF("Upload complete: %u bytes, image %u",
+                         (unsigned int)img_size, (unsigned int)img_num);
         }
     }
     else {
-out_invalid_data:
+out_invalid_data :
         rc = MGMT_ERR_EINVAL;
     }
 
-out:
+out :
     BOOT_LOG_DBG("RX: 0x%x", rc);
     zcbor_map_start_encode(cbor_state, 10);
     zcbor_tstr_put_lit_cast(cbor_state, "rc");
@@ -1489,6 +1516,9 @@ out:
         #endif
        ) {
         rc = boot_handle_enc_fw(fap);
+        if (rc != 0) {
+            BOOT_LOG_ERR("Error %d decrypting uploaded image", rc);
+        }
     }
     #endif
 
@@ -1593,20 +1623,25 @@ bs_reset(char* buf, int len) {
     bs_rc_rsp(rc);
 
     if (rc == 0) {
-#ifdef __ZEPHYR__
-#ifdef CONFIG_MULTITHREADING
+        BOOT_LOG_INF("Reset requested via serial recovery");
+
+        #ifdef __ZEPHYR__
+        #ifdef CONFIG_MULTITHREADING
         k_sleep(K_MSEC(250));
-#else
+        #else
         k_busy_wait(250000);
-#endif
+        #endif
+
+        /* After the wait: LOG_PANIC while USB is still active overflows the UDC stack */
+        ZEPHYR_BOOT_LOG_STOP();
         sys_reboot(SYS_REBOOT_COLD);
-#elif __ESPRESSIF__
+        #elif __ESPRESSIF__
         esp_rom_delay_us(250000);
         bootloader_reset();
-#else
+        #else
         os_cputime_delay_usecs(250000);
         hal_system_reset();
-#endif
+        #endif
     }
 }
 

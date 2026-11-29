@@ -53,13 +53,22 @@ sim_test!(bad_secondary_slot, make_bad_secondary_slot_image(ImageManipulation::B
 sim_test!(secondary_trailer_leftover, make_erased_secondary_image(), run_secondary_leftover_trailer());
 sim_test!(bootstrap, make_bootstrap_image(), run_bootstrap());
 sim_test!(oversized_bootstrap, make_oversized_bootstrap_image(), run_oversized_bootstrap());
+sim_test!(sector_aligned_bootstrap, make_sector_aligned_bootstrap_image(), run_bootstrap());
 sim_test!(norevert_newimage, make_no_upgrade_image(&NO_DEPS, ImageManipulation::None), run_norevert_newimage());
 sim_test!(basic_revert, make_image(&NO_DEPS, true), run_basic_revert());
 sim_test!(revert_with_fails, make_image(&NO_DEPS, false), run_revert_with_fails());
+sim_test!(revert_with_torn_writes, make_image(&NO_DEPS, false), run_revert_with_torn_writes());
+sim_test!(revert_with_double_fails, make_image(&NO_DEPS, false), run_revert_with_double_fails(false));
+sim_test!(revert_with_double_torn_fails, make_image(&NO_DEPS, false), run_revert_with_double_fails(true));
 sim_test!(perm_with_fails, make_image(&NO_DEPS, true), run_perm_with_fails());
 sim_test!(perm_with_random_fails, make_image(&NO_DEPS, true), run_perm_with_random_fails(5));
 sim_test!(norevert, make_image(&NO_DEPS, true), run_norevert());
 sim_test!(oversized_secondary_slot, make_oversized_secondary_slot_image(), run_fail_upgrade_primary_intact());
+sim_test!(swap_write_fail_primary, make_image(&NO_DEPS, false), run_swap_write_fail(false));
+sim_test!(swap_write_fail_scratch, make_image(&NO_DEPS, false), run_swap_write_fail(true));
+sim_test!(overwrite_write_fail, make_image(&NO_DEPS, false), run_overwrite_write_fail());
+sim_test!(status_gap, make_image(&NO_DEPS, false), run_status_gap());
+sim_test!(primary_enc_key_fail, make_image(&NO_DEPS, false), run_primary_enc_key_fail());
 #[cfg(feature = "check-load-addr")]
 sim_test!(wrong_load_addr, make_bad_secondary_slot_image(ImageManipulation::WrongOffset), run_fail_upgrade_primary_intact());
 

@@ -136,6 +136,35 @@ static void fill_rsp(struct boot_loader_state* state, struct boot_rsp* rsp) {
     rsp->br_hdr          = boot_img_hdr(state, active_slot);
 }
 
+/**
+ * Fills rsp to indicate how booting should occur. When fault injection
+ * hardening uses double variables (FIH profile MEDIUM or HIGH), a second
+ * copy is filled and compared with the first, to detect a fault during
+ * either fill.
+ *
+ * @param  state        Boot loader status information.
+ * @param  rsp          boot_rsp struct to fill.
+ *
+ * @return 0 if rsp was filled successfully; nonzero otherwise.
+ */
+static int
+fill_and_check_rsp(struct boot_loader_state* state, struct boot_rsp* rsp) {
+    #ifdef FIH_ENABLE_DOUBLE_VARS
+    struct boot_rsp copy_rsp;
+
+    memset(rsp, 0, sizeof(*rsp));
+    memset(&copy_rsp, 0, sizeof(copy_rsp));
+    fill_rsp(state, rsp);
+    fill_rsp(state, &copy_rsp);
+
+    return memcmp(rsp, &copy_rsp, sizeof(*rsp));
+    #else
+    fill_rsp(state, rsp);
+
+    return 0;
+    #endif
+}
+
 #if (BOOT_IMAGE_NUMBER > 1)
 
 static int
@@ -308,7 +337,7 @@ boot_verify_slot_dependencies(struct boot_loader_state* state, uint32_t slot) {
     int rc;
 
     fap = BOOT_IMG_AREA(state, slot);
-    assert(fap != NULL);
+    ASSERT(fap != NULL);
 
     BOOT_LOG_DBG("boot_verify_slot_dependencies");
     #if defined(MCUBOOT_SWAP_USING_OFFSET)
@@ -371,7 +400,7 @@ done :
 void boot_status_reset(struct boot_status* bs) {
     #ifdef MCUBOOT_ENC_IMAGES
     memset(&bs->enckey, 0xff, BOOT_NUM_SLOTS * BOOT_ENC_KEY_ALIGN_SIZE);
-    #if MCUBOOT_SWAP_SAVE_ENCTLV
+    #ifdef MCUBOOT_SWAP_SAVE_ENCTLV
     memset(&bs->enctlv, 0xff, BOOT_NUM_SLOTS * BOOT_ENC_TLV_ALIGN_SIZE);
     #endif
     #endif /* MCUBOOT_ENC_IMAGES */
@@ -423,8 +452,7 @@ int boot_write_status(const struct boot_loader_state* state, struct boot_status*
      *       first two status writes go to the scratch which will be copied to
      *       the primary slot!
      */
-
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     if (bs->use_scratch) {
         /* Write to scratch. */
         fap = state->scratch.area;
@@ -433,7 +461,7 @@ int boot_write_status(const struct boot_loader_state* state, struct boot_status*
     #endif
         /* Write to the primary slot. */
         fap = BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY);
-    #if MCUBOOT_SWAP_USING_SCRATCH
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
     }
     #endif
 
@@ -460,10 +488,12 @@ int boot_write_status(const struct boot_loader_state* state, struct boot_status*
 
 #if !defined(MCUBOOT_DIRECT_XIP) && !defined(MCUBOOT_RAM_LOAD)
 #if !defined(MCUBOOT_LOGICAL_SECTOR_SIZE) || (MCUBOOT_LOGICAL_SECTOR_SIZE == 0)
-static fih_ret split_image_check(struct image_header* app_hdr,
-                                 const struct flash_area* app_fap,
-                                 struct image_header* loader_hdr,
-                                 const struct flash_area* loader_fap) {
+static fih_ret
+split_image_check(struct boot_loader_state* state,
+                  struct image_header* app_hdr,
+                  const struct flash_area* app_fap,
+                  struct image_header* loader_hdr,
+                  const struct flash_area* loader_fap) {
     static void* tmpbuf;
     uint8_t loader_hash[IMAGE_HASH_SIZE];
     FIH_DECLARE(fih_rc, FIH_FAILURE);
@@ -475,14 +505,14 @@ static fih_ret split_image_check(struct image_header* app_hdr,
         }
     }
 
-    FIH_CALL(bootutil_img_validate, fih_rc, NULL, loader_hdr, loader_fap,
+    FIH_CALL(bootutil_img_validate, fih_rc, state, loader_hdr, loader_fap,
              tmpbuf, BOOT_TMPBUF_SZ, NULL, 0, loader_hash);
 
     if (FIH_NOT_EQ(fih_rc, FIH_SUCCESS)) {
         FIH_RET(fih_rc);
     }
 
-    FIH_CALL(bootutil_img_validate, fih_rc, NULL, app_hdr, app_fap,
+    FIH_CALL(bootutil_img_validate, fih_rc, state, app_hdr, app_fap,
              tmpbuf, BOOT_TMPBUF_SZ, loader_hash, IMAGE_HASH_SIZE, NULL);
 
 out :
@@ -549,7 +579,7 @@ static fih_ret boot_validate_slot(struct boot_loader_state* state, int slot,
     #endif
 
     fap = BOOT_IMG_AREA(state, slot);
-    assert(fap != NULL);
+    ASSERT(fap != NULL);
 
     hdr = boot_img_hdr(state, slot);
     if (boot_check_header_erased(state, slot) || (hdr->ih_flags & IMAGE_F_NON_BOOTABLE)) {
@@ -572,7 +602,7 @@ static fih_ret boot_validate_slot(struct boot_loader_state* state, int slot,
                 boot_swap_type_multi(BOOT_CURR_IMG(state)) == BOOT_SWAP_TYPE_REVERT) {
                 const struct flash_area* fap_pri = BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY);
 
-                assert(fap_pri != NULL);
+                ASSERT(fap_pri != NULL);
 
                 if (swap_scramble_trailer_sectors(state, fap_pri) == 0) {
                     BOOT_LOG_INF("Cleared image %d primary slot trailer due to stuck revert",
@@ -887,14 +917,24 @@ boot_copy_region(struct boot_loader_state* state,
                         blk_sz = tlv_off - abs_off - idx;
                     }
                 }
+
                 if (source_slot == 0) {
-                    boot_enc_encrypt(BOOT_CURR_ENC_SLOT(state, source_slot),
-                            (abs_off + idx) - hdr->ih_hdr_size, blk_sz,
-                            blk_off, &buf[idx]);
-                } else {
-                    boot_enc_decrypt(BOOT_CURR_ENC_SLOT(state, source_slot),
-                            (abs_off + idx) - hdr->ih_hdr_size, blk_sz,
-                            blk_off, &buf[idx]);
+                    rc = boot_enc_encrypt(BOOT_CURR_ENC_SLOT(state, source_slot),
+                                          (abs_off + idx) - hdr->ih_hdr_size, blk_sz,
+                                          blk_off, &buf[idx]);
+                }
+                else {
+                    rc = boot_enc_decrypt(BOOT_CURR_ENC_SLOT(state, source_slot),
+                                          (abs_off + idx) - hdr->ih_hdr_size, blk_sz,
+                                          blk_off, &buf[idx]);
+                }
+
+                if (rc != 0) {
+                    /* Don't write a chunk whose transform failed. */
+                    BOOT_LOG_ERR("Failed to %s image data; Image=%u",
+                                 source_slot == 0 ? "encrypt" : "decrypt",
+                                 image_index);
+                    return BOOT_EBADIMAGE;
                 }
             }
         }
@@ -954,7 +994,9 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
         defined(MCUBOOT_SWAP_USING_OFFSET)
     uint32_t src_size = 0;
     rc = boot_read_image_size(state, BOOT_SLOT_SECONDARY, &src_size);
-    assert(rc == 0);
+    if (rc != 0) {
+        return rc;
+    }
     #endif
 
     image_index = BOOT_CURR_IMG(state);
@@ -963,23 +1005,24 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
     BOOT_LOG_INF("Erasing the primary slot");
 
     fap_primary_slot = BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY);
-    assert(fap_primary_slot != NULL);
+    ASSERT(fap_primary_slot != NULL);
 
     fap_secondary_slot = BOOT_IMG_AREA(state, BOOT_SLOT_SECONDARY);
-    assert(fap_secondary_slot != NULL);
+    ASSERT(fap_secondary_slot != NULL);
 
     sect_count = boot_img_num_sectors(state, BOOT_SLOT_PRIMARY);
     for (sect = 0, size = 0; sect < sect_count; sect++) {
         this_size = boot_img_sector_size(state, BOOT_SLOT_PRIMARY, sect);
         rc = boot_erase_region(fap_primary_slot, size, this_size, false);
-        assert(rc == 0);
+        if (rc != 0) {
+            return rc;
+        }
 
         #if defined(MCUBOOT_OVERWRITE_ONLY_FAST) || \
             defined(MCUBOOT_SWAP_USING_MOVE)     || \
             defined(MCUBOOT_SWAP_USING_OFFSET)
         if ((size + this_size) >= src_size) {
-            size += src_size - size;
-            size += BOOT_WRITE_SZ(state) - (size % BOOT_WRITE_SZ(state));
+            size = ALIGN_UP(src_size, BOOT_WRITE_SZ(state));
             break;
         }
         #endif
@@ -1000,7 +1043,9 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
     } while (sz < trailer_sz);
 
     rc = boot_erase_region(fap_primary_slot, off, sz, false);
-    assert(rc == 0);
+    if (rc != 0) {
+        return rc;
+    }
     #endif
 
     #ifdef MCUBOOT_ENC_IMAGES
@@ -1073,7 +1118,12 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
     rc = boot_scramble_region(fap_secondary_slot,
                               boot_img_sector_off(state, BOOT_SLOT_SECONDARY, 0),
                               boot_img_sector_size(state, BOOT_SLOT_SECONDARY, 0), false);
-    assert(rc == 0);
+    if (rc != 0) {
+        /* The copy is complete. If the secondary slot still looks like a
+         * pending upgrade, the next boot repeats the copy, so keep going.
+         */
+        BOOT_LOG_WRN("Failed to erase secondary header; Image=%u", image_index);
+    }
     #endif
 
     last_sector = boot_img_num_sectors(state, BOOT_SLOT_SECONDARY) - 1;
@@ -1083,7 +1133,9 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
                                     last_sector),
                               boot_img_sector_size(state, BOOT_SLOT_SECONDARY,
                                     last_sector), false);
-    assert(rc == 0);
+    if (rc != 0) {
+        BOOT_LOG_WRN("Failed to erase secondary trailer; Image=%u", image_index);
+    }
 
     /* TODO: Perhaps verify the primary slot's signature again? */
 
@@ -1092,6 +1144,52 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
 #endif
 
 #if !defined(MCUBOOT_OVERWRITE_ONLY)
+#ifdef MCUBOOT_ENC_IMAGES
+/**
+ * Loads the encryption key of one slot before a new swap starts.
+ *
+ * @param slot                  The slot whose key is loaded.
+ * @param bs                    The current boot status.
+ *
+ * @return                      0 if the slot is not encrypted or its key is
+ *                              ready for use; nonzero on failure.
+ */
+static int
+boot_swap_load_enc_key(struct boot_loader_state* state, int slot,
+                       struct boot_status* bs) {
+    struct image_header* hdr;
+    int rc;
+
+    hdr = boot_img_hdr(state, slot);
+    /* Don't trust the flags or parse the TLVs of a slot without a valid
+     * image header; an empty slot is not encrypted.
+     */
+    if ((hdr->ih_magic != IMAGE_MAGIC) || !IS_ENCRYPTED(hdr)) {
+        memset(bs->enckey[slot], 0xFF, BOOT_ENC_KEY_ALIGN_SIZE);
+        return 0;
+    }
+
+    rc = boot_enc_load(state, slot, hdr, BOOT_IMG_AREA(state, slot), bs);
+    if (rc < 0) {
+        BOOT_LOG_ERR("Failed to load encryption key; Image=%u slot=%d",
+                     BOOT_CURR_IMG(state), slot);
+        return BOOT_EBADIMAGE;
+    }
+
+    /* rc == 1 means the key is already loaded. */
+    if (rc == 0) {
+        rc = boot_enc_set_key(BOOT_CURR_ENC_SLOT(state, slot), bs->enckey[slot]);
+        if (rc != 0) {
+            BOOT_LOG_ERR("Failed to set encryption key; Image=%u slot=%d",
+                         BOOT_CURR_IMG(state), slot);
+            return BOOT_EBADIMAGE;
+        }
+    }
+
+    return 0;
+}
+#endif
+
 /**
  * Swaps the two images in flash.  If a prior copy operation was interrupted
  * by a system reset, this function completes that operation.
@@ -1128,51 +1226,42 @@ static int boot_swap_image(struct boot_loader_state* state, struct boot_status* 
         hdr = boot_img_hdr(state, BOOT_SLOT_PRIMARY);
         if (hdr->ih_magic == IMAGE_MAGIC) {
             rc = boot_read_image_size(state, BOOT_SLOT_PRIMARY, &copy_size);
-            assert(rc == 0);
-        }
-
-        #ifdef MCUBOOT_ENC_IMAGES
-        if (IS_ENCRYPTED(hdr)) {
-            fap = BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY);
-            rc = boot_enc_load(state, BOOT_SLOT_PRIMARY, hdr, fap, bs);
-            assert(rc >= 0);
-
-            if (rc == 0) {
-                rc = boot_enc_set_key(BOOT_CURR_ENC_SLOT(state, BOOT_SLOT_PRIMARY), bs->enckey[BOOT_SLOT_PRIMARY]);
-                assert(rc == 0);
+            if (rc == BOOT_EBADIMAGE) {
+                /* The image in the primary slot can't be parsed, so there
+                 * is nothing of it to keep: size the swap from the
+                 * secondary slot alone, as when its header magic is bad.
+                 */
+                BOOT_LOG_WRN("Bad image size in primary slot; Image=%u",
+                             image_index);
+                copy_size = 0;
             }
-            else {
-                rc = 0;
+            else if (rc != 0) {
+                BOOT_LOG_ERR("Failed to read image size; Image=%u slot=%d rc=%d",
+                             image_index, BOOT_SLOT_PRIMARY, rc);
+                return rc;
             }
         }
-        else {
-            memset(bs->enckey[BOOT_SLOT_PRIMARY], 0xff, BOOT_ENC_KEY_ALIGN_SIZE);
-        }
-        #endif
 
         hdr = boot_img_hdr(state, BOOT_SLOT_SECONDARY);
         if (hdr->ih_magic == IMAGE_MAGIC) {
             rc = boot_read_image_size(state, BOOT_SLOT_SECONDARY, &size);
-            assert(rc == 0);
+            if (rc != 0) {
+                BOOT_LOG_ERR("Failed to read image size; Image=%u slot=%d rc=%d",
+                             image_index, BOOT_SLOT_SECONDARY, rc);
+                return rc;
+            }
         }
 
         #ifdef MCUBOOT_ENC_IMAGES
-        hdr = boot_img_hdr(state, BOOT_SLOT_SECONDARY);
-        if (IS_ENCRYPTED(hdr)) {
-            fap = BOOT_IMG_AREA(state, BOOT_SLOT_SECONDARY);
-            rc = boot_enc_load(state, BOOT_SLOT_SECONDARY, hdr, fap, bs);
-            assert(rc >= 0);
-
-            if (rc == 0) {
-                rc = boot_enc_set_key(BOOT_CURR_ENC_SLOT(state, BOOT_SLOT_SECONDARY), bs->enckey[BOOT_SLOT_SECONDARY]);
-                assert(rc == 0);
-            }
-            else {
-                rc = 0;
-            }
-        }
-        else {
-            memset(bs->enckey[BOOT_SLOT_SECONDARY], 0xff, BOOT_ENC_KEY_ALIGN_SIZE);
+        /* Both keys must be usable before anything is written. If one is
+         * not, nothing has been touched yet: skip the upgrade and boot the
+         * primary slot as it is. The upgrade stays pending.
+         */
+        if ((boot_swap_load_enc_key(state, BOOT_SLOT_PRIMARY, bs)   != 0) ||
+            (boot_swap_load_enc_key(state, BOOT_SLOT_SECONDARY, bs) != 0)) {
+            BOOT_LOG_ERR("Not starting swap; Image=%u", image_index);
+            BOOT_SWAP_TYPE(state) = BOOT_SWAP_TYPE_NONE;
+            return 0;
         }
         #endif
 
@@ -1187,13 +1276,28 @@ static int boot_swap_image(struct boot_loader_state* state, struct boot_status* 
          * If a swap was under way, the swap_size should already be present
          * in the trailer...
          */
+        uint32_t max_size = app_max_size(state);
 
         fap = boot_find_status(state, image_index);
-        assert(fap != NULL);
-        rc = boot_read_swap_size(fap, &bs->swap_size);
-        assert(rc == 0);
+        if ((fap == NULL) || (boot_read_swap_size(fap, &bs->swap_size) != 0)) {
+            BOOT_LOG_ERR("Failed to read swap size; Image=%u", image_index);
+            return BOOT_EFLASH;
+        }
+
+        if (!swap_size_valid(state, bs->swap_size)) {
+            BOOT_LOG_ERR("Invalid swap size %" PRIu32 "; Image=%u",
+                         bs->swap_size, image_index);
+            return BOOT_EBADSTATUS;
+        }
 
         copy_size = bs->swap_size;
+
+        /* Check to see if something has manipulated or corrupted the swap status area */
+        if (copy_size > max_size) {
+            BOOT_LOG_ERR("Swap size value: %" PRIu32 " larger than max image size: %" PRIu32,
+                         copy_size, max_size);
+            return BOOT_EFLASH;
+        }
 
         #ifdef MCUBOOT_ENC_IMAGES
         for (slot = 0; slot < BOOT_NUM_SLOTS; slot++) {
@@ -1203,14 +1307,17 @@ static int boot_swap_image(struct boot_loader_state* state, struct boot_status* 
                 BOOT_LOG_DBG("boot_swap_image: Failed loading key (%d, %d)",
                              image_index, slot);
             }
-            else {
-                boot_enc_set_key(BOOT_CURR_ENC_SLOT(state, slot), bs->enckey[slot]);
+            else if (boot_enc_set_key(BOOT_CURR_ENC_SLOT(state, slot),
+                                      bs->enckey[slot]) != 0) {
+                BOOT_LOG_ERR("Failed to set encryption key; Image=%u slot=%d",
+                             image_index, slot);
+                return BOOT_EBADIMAGE;
             }
         }
         #endif
     }
 
-    swap_run(state, bs, copy_size);
+    rc = swap_run(state, bs, copy_size);
 
     #ifdef MCUBOOT_VALIDATE_PRIMARY_SLOT
     extern int boot_status_fails;
@@ -1219,11 +1326,13 @@ static int boot_swap_image(struct boot_loader_state* state, struct boot_status* 
                      boot_status_fails);
     }
     #endif
+    if (rc != 0) {
+        BOOT_LOG_ERR("Swap failed; Image=%u rc=%d", image_index, rc);
+        return rc;
+    }
 
-    rc = BOOT_HOOK_CALL(boot_copy_region_post_hook, 0, BOOT_CURR_IMG(state),
-                        BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY), size);
-
-    return (0);
+    return BOOT_HOOK_CALL(boot_copy_region_post_hook, 0, BOOT_CURR_IMG(state),
+                          BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY), size);
 }
 #endif
 
@@ -1259,7 +1368,9 @@ static int boot_perform_update(struct boot_loader_state* state, struct boot_stat
     #else
     rc = boot_swap_image(state, bs);
     #endif
-    assert(rc == 0);
+    if (rc != 0) {
+        return rc;
+    }
 
     #ifndef MCUBOOT_OVERWRITE_ONLY
     /* The following state needs image_ok be explicitly set after the
@@ -1320,7 +1431,9 @@ static int boot_complete_partial_swap(struct boot_loader_state* state,
      * `swap-type` trailer field.
      */
     rc = boot_swap_image(state, bs);
-    assert(rc == 0);
+    if (rc != 0) {
+        return rc;
+    }
 
     BOOT_SWAP_TYPE(state) = bs->swap_type;
 
@@ -1344,7 +1457,7 @@ static int boot_complete_partial_swap(struct boot_loader_state* state,
 
     if (BOOT_SWAP_TYPE(state) == BOOT_SWAP_TYPE_PANIC) {
         BOOT_LOG_ERR("panic!");
-        assert(0);
+        ASSERT(0);
 
         /* Loop forever... */
         while (true) {
@@ -1421,15 +1534,24 @@ static void boot_review_image_swap_types(struct boot_loader_state* state,
  * @param state                 TODO
  * @param bs                    Pointer where the read and possibly updated
  *                              boot status can be written to.
+ *
+ * @return                      0 on success; nonzero if an interrupted swap
+ *                              could not be completed and the primary slot
+ *                              must not be booted.
  */
-static void boot_prepare_image_for_update(struct boot_loader_state* state,
-                                          struct boot_status* bs) {
+static int
+boot_prepare_image_for_update(struct boot_loader_state* state,
+                              struct boot_status* bs) {
     int rc;
     FIH_DECLARE(fih_rc, FIH_FAILURE);
 
-#if defined(MCUBOOT_SERIAL_IMG_GRP_SLOT_INFO) || defined(MCUBOOT_DATA_SHARING)
-    int max_size;
-#endif
+    #if defined(MCUBOOT_SERIAL_IMG_GRP_SLOT_INFO) || defined(MCUBOOT_DATA_SHARING)
+    uint32_t max_size;
+    #endif
+
+    #ifdef BOOT_BOOTSTRAP_VALIDATE_PRIMARY_ONCE
+    state->primary_validated[BOOT_CURR_IMG(state)] = false;
+    #endif
 
     /* Attempt to read an image header from each slot. */
     rc = boot_read_image_headers(state, false, NULL);           /* MCUBOOT_SEQ03 */
@@ -1438,10 +1560,10 @@ static void boot_prepare_image_for_update(struct boot_loader_state* state,
         BOOT_LOG_WRN("Failed reading image headers; Image=%u",
                      BOOT_CURR_IMG(state));
         BOOT_SWAP_TYPE(state) = BOOT_SWAP_TYPE_NONE;
-        return;
+        return 0;
     }
 
-#if defined(MCUBOOT_SERIAL_IMG_GRP_SLOT_INFO) || defined(MCUBOOT_DATA_SHARING)
+    #if defined(MCUBOOT_SERIAL_IMG_GRP_SLOT_INFO) || defined(MCUBOOT_DATA_SHARING)
     /* Fetch information on maximum sizes for later usage, if needed */
     max_size = app_max_size(state);
 
@@ -1449,7 +1571,7 @@ static void boot_prepare_image_for_update(struct boot_loader_state* state,
         image_max_sizes[BOOT_CURR_IMG(state)].calculated = true;
         image_max_sizes[BOOT_CURR_IMG(state)].max_size = max_size;
     }
-#endif
+    #endif
 
     /* If the current image's slots aren't compatible, no swap is possible.
      * Just boot into primary slot.
@@ -1461,11 +1583,12 @@ static void boot_prepare_image_for_update(struct boot_loader_state* state,
         #ifndef MCUBOOT_OVERWRITE_ONLY
         rc = swap_read_status(state, bs);
         if (rc != 0) {
-            BOOT_LOG_WRN("Failed reading boot status; Image=%u",
+            /* A swap may be under way, and the primary slot may hold a
+             * partly swapped image: don't boot it.
+             */
+            BOOT_LOG_ERR("Failed reading boot status; Image=%u",
                          BOOT_CURR_IMG(state));
-            /* Continue with next image if there is one. */
-            BOOT_SWAP_TYPE(state) = BOOT_SWAP_TYPE_NONE;
-            return;
+            return rc;
         }
         #endif
 
@@ -1486,7 +1609,7 @@ static void boot_prepare_image_for_update(struct boot_loader_state* state,
             BOOT_LOG_WRN("Failed reading image headers; Image=%u",
                          BOOT_CURR_IMG(state));
             BOOT_SWAP_TYPE(state) = BOOT_SWAP_TYPE_NONE;
-            return;
+            return 0;
         }
         #endif
 
@@ -1503,13 +1626,17 @@ static void boot_prepare_image_for_update(struct boot_loader_state* state,
             /* Should never arrive here, overwrite-only mode has
              * no swap state.
              */
-            assert(0);
+            ASSERT(0);
             #else
             /* Determine the type of swap operation being resumed from the
              * `swap-type` trailer field.
              */
             rc = boot_complete_partial_swap(state, bs);
-            assert(rc == 0);
+            if (rc != 0) {
+                BOOT_LOG_ERR("Failed to complete interrupted swap; Image=%u",
+                             BOOT_CURR_IMG(state));
+                return rc;
+            }
             #endif
 
             /* Attempt to read an image header from each slot. Ensure that image headers in slots
@@ -1527,7 +1654,12 @@ static void boot_prepare_image_for_update(struct boot_loader_state* state,
              * as boot status.
              */
             rc = boot_read_image_headers(state, false, NULL);
-            assert(rc == 0);
+            if (rc != 0) {
+                /* Don't boot with the headers from before the swap. */
+                BOOT_LOG_ERR("Failed reading image headers after swap; Image=%u",
+                             BOOT_CURR_IMG(state));
+                return rc;
+            }
 
             /* Swap has finished set to NONE */
             BOOT_SWAP_TYPE(state) = BOOT_SWAP_TYPE_NONE;
@@ -1562,6 +1694,16 @@ static void boot_prepare_image_for_update(struct boot_loader_state* state,
                  */
                 FIH_CALL(boot_validate_slot, fih_rc,
                          state, BOOT_SLOT_PRIMARY, bs, 0);
+
+                #ifdef BOOT_BOOTSTRAP_VALIDATE_PRIMARY_ONCE
+                /* Nothing is copied when it is valid: no need to validate
+                 * it again before booting.
+                 */
+                state->primary_validated[BOOT_CURR_IMG(state)] =
+                    !boot_check_header_erased(state, BOOT_SLOT_PRIMARY) &&
+                    FIH_EQ(fih_rc, FIH_SUCCESS);
+                #endif
+
                 if (boot_check_header_erased(state, BOOT_SLOT_PRIMARY) ||
                     FIH_NOT_EQ(fih_rc, FIH_SUCCESS)) {
 
@@ -1586,6 +1728,8 @@ static void boot_prepare_image_for_update(struct boot_loader_state* state,
         /* In that case if slots are not compatible. */
         BOOT_SWAP_TYPE(state) = BOOT_SWAP_TYPE_NONE;
     }
+
+    return 0;
 }
 
 /**
@@ -1883,7 +2027,11 @@ fih_ret /**/context_boot_go(struct boot_loader_state* state, struct boot_rsp* rs
          * Note boot_read_sectors returns BOOT_EFLASH_SEC for errors regarding the secondary slot.
          */
         if (rc != BOOT_EFLASH) {
-            boot_prepare_image_for_update(state, &bs);              /* MCUBOOT_SEQ02 */
+            rc = boot_prepare_image_for_update(state, &bs);             /* MCUBOOT_SEQ02 */
+            if (rc != 0) {
+                FIH_SET(fih_rc, FIH_FAILURE);
+                goto out;
+            }
         }
 
         if (BOOT_IS_UPGRADE(BOOT_SWAP_TYPE(state))) {
@@ -1959,7 +2107,16 @@ fih_ret /**/context_boot_go(struct boot_loader_state* state, struct boot_rsp* rs
                 if (rc == BOOT_HOOK_REGULAR) {
                     rc = boot_perform_update(state, &bs);       /* MCUBOOT_SEQ09 */
                 }
-                assert(rc == 0);
+
+                if ((rc != 0) && (BOOT_SWAP_TYPE(state) != BOOT_SWAP_TYPE_PANIC)) {
+                    /* The swap or copy did not complete. Don't boot; the
+                     * upgrade is resumed or retried on the next boot.
+                     */
+                    BOOT_LOG_ERR("Image upgrade failed; Image=%u",
+                                 BOOT_CURR_IMG(state));
+                    FIH_SET(fih_rc, FIH_FAILURE);
+                    goto out;
+                }
                 break;
 
             case BOOT_SWAP_TYPE_FAIL :
@@ -1982,7 +2139,7 @@ fih_ret /**/context_boot_go(struct boot_loader_state* state, struct boot_rsp* rs
 
         if (BOOT_SWAP_TYPE(state) == BOOT_SWAP_TYPE_PANIC) {
             BOOT_LOG_ERR("panic!");
-            assert(0);
+            ASSERT(0);
 
             /* Loop forever... */
             FIH_PANIC;
@@ -2029,7 +2186,16 @@ fih_ret /**/context_boot_go(struct boot_loader_state* state, struct boot_rsp* rs
         }
 
         #ifdef MCUBOOT_VALIDATE_PRIMARY_SLOT
-        FIH_CALL(boot_validate_slot, fih_rc, state, BOOT_SLOT_PRIMARY, NULL, 0);    /* MCUBOOT_SEQ15 */
+        #ifdef BOOT_BOOTSTRAP_VALIDATE_PRIMARY_ONCE
+        if (BOOT_SWAP_TYPE(state) == BOOT_SWAP_TYPE_NONE &&
+            state->primary_validated[BOOT_CURR_IMG(state)]) {
+            FIH_SET(fih_rc, FIH_SUCCESS);
+        }
+        else
+        #endif
+        {
+            FIH_CALL(boot_validate_slot, fih_rc, state, BOOT_SLOT_PRIMARY, NULL, 0);
+        }
         /* Check for all possible values is redundant in normal operation it
          * is meant to prevent FI attack.
          */
@@ -2077,7 +2243,10 @@ fih_ret /**/context_boot_go(struct boot_loader_state* state, struct boot_rsp* rs
         FIH_PANIC;
     }
 
-    fill_rsp(state, rsp);                                                       /* MCUBOOT_SEQ17 */
+    if (fill_and_check_rsp(state, rsp) != 0) {
+        FIH_SET(fih_rc, FIH_FAILURE);
+        goto out;
+    }
 
     fih_rc = FIH_SUCCESS;
 
@@ -2114,11 +2283,18 @@ fih_ret split_go(int loader_slot, int split_slot, void** entry) {
     loader_flash_id = flash_area_id_from_image_slot(loader_slot);
     rc = flash_area_open(loader_flash_id,
                          &BOOT_IMG_AREA(&boot_data, loader_slot));
-    assert(rc == 0);
+    ASSERT(rc == 0);
+
     split_flash_id = flash_area_id_from_image_slot(split_slot);
     rc = flash_area_open(split_flash_id,
                          &BOOT_IMG_AREA(&boot_data, split_slot));
+    ASSERT(rc == 0);
+
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
+    rc = flash_area_open(FLASH_AREA_IMAGE_SCRATCH,
+                         &BOOT_SCRATCH_AREA(&boot_data));
     assert(rc == 0);
+    #endif
 
     /* Determine the sector layout of the image slots and scratch area. */
     rc = boot_read_sectors(&boot_data, sectors);
@@ -2136,7 +2312,7 @@ fih_ret split_go(int loader_slot, int split_slot, void** entry) {
      * bootable or non-bootable image.  Just validate that the image check
      * passes which is distinct from the normal check.
      */
-    FIH_CALL(split_image_check, fih_rc,
+    FIH_CALL(split_image_check, fih_rc, &boot_data,
              boot_img_hdr(&boot_data, split_slot),
              BOOT_IMG_AREA(&boot_data, split_slot),
              boot_img_hdr(&boot_data, loader_slot),
@@ -2150,7 +2326,10 @@ fih_ret split_go(int loader_slot, int split_slot, void** entry) {
     *entry = (void*)entry_val;
     rc = SPLIT_GO_OK;
 
-done:
+done :
+    #ifdef MCUBOOT_SWAP_USING_SCRATCH
+    flash_area_close(BOOT_SCRATCH_AREA(&boot_data));
+    #endif
     flash_area_close(BOOT_IMG_AREA(&boot_data, split_slot));
     flash_area_close(BOOT_IMG_AREA(&boot_data, loader_slot));
     free(sectors);
@@ -2292,13 +2471,20 @@ static int boot_select_or_erase(struct boot_loader_state* state) {
     active_slot = state->slot_usage[BOOT_CURR_IMG(state)].active_slot;
 
     fap = BOOT_IMG_AREA(state, active_slot);
-    assert(fap != NULL);
+    ASSERT(fap != NULL);
 
     active_swap_state = &(state->slot_usage[BOOT_CURR_IMG(state)].swap_state);
 
     memset(active_swap_state, 0, sizeof(struct boot_swap_state));
     rc = boot_read_swap_state(fap, active_swap_state);
-    assert(rc == 0);
+    if (rc != 0) {
+        /* The trailer could not be read, which says nothing about the image
+         * itself: don't select the slot, but don't erase it either.
+         */
+        BOOT_LOG_WRN("Failed to read the trailer of the image in the %s slot.",
+                     (active_slot == BOOT_SLOT_PRIMARY) ? "primary" : "secondary");
+        return rc;
+    }
 
     if (active_swap_state->magic != BOOT_MAGIC_GOOD ||
         ((active_swap_state->copy_done == BOOT_FLAG_SET) &&
@@ -2311,7 +2497,7 @@ static int boot_select_or_erase(struct boot_loader_state* state) {
         BOOT_LOG_DBG("Erasing faulty image in the %s slot.",
                      (active_slot == BOOT_SLOT_PRIMARY) ? "primary" : "secondary");
         rc = boot_scramble_region(fap, 0, flash_area_get_size(fap), false);
-        assert(rc == 0);
+        ASSERT(rc == 0);
         rc = -1;
     }
     else {
@@ -2349,7 +2535,7 @@ static int boot_select_or_erase(struct boot_loader_state* state) {
 fih_ret boot_load_and_validate_images(struct boot_loader_state* state) {
     uint32_t active_slot;
     int rc;
-    fih_ret fih_rc;
+    FIH_DECLARE(fih_rc, FIH_FAILURE);
 
     /* Go over all the images and try to load one */
     IMAGES_ITER(BOOT_CURR_IMG(state)) {
@@ -2397,7 +2583,9 @@ fih_ret boot_load_and_validate_images(struct boot_loader_state* state) {
             #if defined(MCUBOOT_DIRECT_XIP_REVERT) || defined(MCUBOOT_RAM_LOAD_REVERT)
             rc = boot_select_or_erase(state);
             if (rc != 0) {
-                /* The selected image slot has been erased. */
+                /* The selected image slot can't be used; it may have been
+                 * erased.
+                 */
                 state->slot_usage[BOOT_CURR_IMG(state)].slot_available[active_slot] = false;
                 state->slot_usage[BOOT_CURR_IMG(state)].active_slot = BOOT_SLOT_NONE;
                 continue;
@@ -2556,9 +2744,12 @@ fih_ret context_boot_go(struct boot_loader_state* state, struct boot_rsp* rsp) {
     print_loaded_images(state);
     #endif
 
-    fill_rsp(state, rsp);
+    if (fill_and_check_rsp(state, rsp) != 0) {
+        FIH_SET(fih_rc, FIH_FAILURE);
+        goto close;
+    }
 
-close:
+close :
     boot_close_all_flash_areas(state);
 
 out :
@@ -2613,7 +2804,20 @@ fih_ret boot_go_for_image_id(struct boot_rsp* rsp, uint32_t image_id) {
     boot_data.img_mask[image_id] = 0;
     #endif
 
+    #if (BOOT_IMAGE_NUMBER > 1) && defined(FIH_ENABLE_DOUBLE_VARS)
+    bool copy_img_mask[BOOT_IMAGE_NUMBER];
+
+    memcpy(copy_img_mask, boot_data.img_mask, sizeof(copy_img_mask));
+    #endif
+
     FIH_CALL(context_boot_go, fih_rc, &boot_data, rsp);
+
+    #if (BOOT_IMAGE_NUMBER > 1) && defined(FIH_ENABLE_DOUBLE_VARS)
+    if (memcmp(boot_data.img_mask, copy_img_mask, sizeof(copy_img_mask)) != 0) {
+        FIH_SET(fih_rc, FIH_FAILURE);
+    }
+    #endif
+
     FIH_RET(fih_rc);
 }
 

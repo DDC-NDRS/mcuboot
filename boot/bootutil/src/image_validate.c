@@ -55,6 +55,14 @@ BOOT_LOG_MODULE_DECLARE(mcuboot);
 #endif
 #include "bootutil_priv.h"
 
+#ifdef MCUBOOT_SIM_SIG_CACHE
+/* Simulator only: memo of verified signatures, see sim_sig_cache.h. */
+#include "sim_sig_cache.h"
+#ifdef MCUBOOT_BUILTIN_KEY
+#error "MCUBOOT_SIM_SIG_CACHE needs the key bytes, which MCUBOOT_BUILTIN_KEY lacks"
+#endif
+#endif
+
 /*
  * Currently, we only support being able to verify one type of
  * signature, because there is a single verification function that we
@@ -88,8 +96,6 @@ BOOT_LOG_MODULE_DECLARE(mcuboot);
 #define EXPECTED_SIG_TLV        IMAGE_TLV_ED25519
 #define SIG_BUF_SIZE            64
 #define EXPECTED_SIG_LEN(x)     ((x) == SIG_BUF_SIZE)
-#else
-#define SIG_BUF_SIZE 32 /* no signing, sha256 digest only */
 #endif
 
 #if (defined(MCUBOOT_HW_KEY)       + \
@@ -222,14 +228,14 @@ bootutil_img_validate(struct boot_loader_state* state,
      */
     int key_id = image_index;
     #endif /* !MCUBOOT_BUILTIN_KEY */
-
-    #ifdef MCUBOOT_HW_KEY
     uint8_t key_buf[KEY_BUF_SIZE];
-    #endif
     #endif /* EXPECTED_SIG_TLV */
 
     struct image_tlv_iter it;
-    uint8_t buf[SIG_BUF_SIZE];
+    #if defined(SIG_BUF_SIZE)
+    uint8_t sig_buf[SIG_BUF_SIZE];
+    #endif
+    uint8_t hash_buf[IMAGE_HASH_SIZE];
     #if defined(EXPECTED_HASH_TLV) && !defined(MCUBOOT_SIGN_PURE)
     int image_hash_valid = 0;
     uint8_t hash[IMAGE_HASH_SIZE];
@@ -359,12 +365,13 @@ bootutil_img_validate(struct boot_loader_state* state,
                 rc = -1;
                 goto out;
             }
-            rc = LOAD_IMAGE_DATA(hdr, fap, off, buf, sizeof(hash));
+
+            rc = LOAD_IMAGE_DATA(hdr, fap, off, hash_buf, sizeof(hash));
             if (rc) {
                 goto out;
             }
 
-            FIH_CALL(boot_fih_memequal, fih_rc, hash, buf, sizeof(hash));
+            FIH_CALL(boot_fih_memequal, fih_rc, hash, hash_buf, sizeof(hash));
             if (FIH_NOT_EQ(fih_rc, FIH_SUCCESS)) {
                 FIH_SET(fih_rc, FIH_FAILURE);
                 goto out;
@@ -385,12 +392,13 @@ bootutil_img_validate(struct boot_loader_state* state,
                 rc = -1;
                 goto out;
             }
+
             #ifndef MCUBOOT_HW_KEY
-            rc = LOAD_IMAGE_DATA(hdr, fap, off, buf, len);
+            rc = LOAD_IMAGE_DATA(hdr, fap, off, key_buf, len);
             if (rc) {
                 goto out;
             }
-            key_id = bootutil_find_key(buf, len);
+            key_id = bootutil_find_key(key_buf, len);
             #else
             rc = LOAD_IMAGE_DATA(hdr, fap, off, key_buf, len);
             if (rc) {
@@ -398,6 +406,7 @@ bootutil_img_validate(struct boot_loader_state* state,
             }
             key_id = bootutil_find_key(image_index, key_buf, len);
             #endif /* !MCUBOOT_HW_KEY */
+
             /*
              * The key may not be found, which is acceptable.  There
              * can be multiple signatures, each preceded by a key.
@@ -414,27 +423,51 @@ bootutil_img_validate(struct boot_loader_state* state,
                 key_id = -1;
                 continue;
             }
-            if (!EXPECTED_SIG_LEN(len) || len > sizeof(buf)) {
+
+            if (!EXPECTED_SIG_LEN(len) || (len > sizeof(sig_buf))) {
                 rc = -1;
                 goto out;
             }
-            rc = LOAD_IMAGE_DATA(hdr, fap, off, buf, len);
+
+            rc = LOAD_IMAGE_DATA(hdr, fap, off, sig_buf, len);
             if (rc) {
                 goto out;
             }
 
             #ifndef MCUBOOT_SIGN_PURE
+            #ifdef MCUBOOT_SIM_SIG_CACHE
+            /* Skip the public-key operation for a triple that has already
+             * verified, and record each new one that does.  The key is
+             * identified by its bytes rather than by key_id, which with
+             * MCUBOOT_HW_KEY refers to whatever key the image provided.
+             */
+            if (sim_sig_cache_lookup(bootutil_keys[key_id].key,
+                                     *bootutil_keys[key_id].len,
+                                     hash, sizeof(hash), sig_buf, len)) {
+                FIH_SET(valid_signature, FIH_SUCCESS);
+            }
+            else {
+                FIH_CALL(bootutil_verify_sig, valid_signature, hash, sizeof(hash),
+                         sig_buf, len, key_id);
+                if (FIH_EQ(valid_signature, FIH_SUCCESS)) {
+                    sim_sig_cache_insert(bootutil_keys[key_id].key,
+                                         *bootutil_keys[key_id].len,
+                                         hash, sizeof(hash), sig_buf, len);
+                }
+            }
+            #else
             FIH_CALL(bootutil_verify_sig, valid_signature, hash, sizeof(hash),
-                                                           buf, len, key_id);
+                     sig_buf, len, key_id);
+            #endif /* MCUBOOT_SIM_SIG_CACHE */
             #else
             rc = flash_device_base(flash_area_get_device_id(fap), &base);
             if (rc != 0) {
                 goto out;
             }
 
-#if defined(MCUBOOT_SWAP_USING_OFFSET)
+            #if defined(MCUBOOT_SWAP_USING_OFFSET)
             base += boot_get_state_secondary_offset(state, fap);
-#endif
+            #endif
 
             /* Directly check signature on the image, by using the mapping of
              * a device to memory. The pointer is beginning of image in flash,
@@ -442,7 +475,7 @@ bootutil_img_validate(struct boot_loader_state* state,
              */
             FIH_CALL(bootutil_verify_sig, valid_signature, (void *)(base + flash_area_get_off(fap)),
                      hdr->ih_hdr_size + hdr->ih_img_size + hdr->ih_protect_tlv_size,
-                     buf, len, key_id);
+                     sig_buf, len, key_id);
             #endif
             key_id = -1;
             break;

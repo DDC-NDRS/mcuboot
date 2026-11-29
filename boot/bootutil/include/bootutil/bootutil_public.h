@@ -79,7 +79,7 @@ extern "C" {
 #ifdef MCUBOOT_BOOT_MAX_ALIGN
 
 #if defined(MCUBOOT_SWAP_USING_MOVE) || defined(MCUBOOT_SWAP_USING_SCRATCH) || defined(MCUBOOT_SWAP_USING_OFFSET)
-_Static_assert(MCUBOOT_BOOT_MAX_ALIGN >= 8 && MCUBOOT_BOOT_MAX_ALIGN <= 32,
+_Static_assert((MCUBOOT_BOOT_MAX_ALIGN >= 8) && (MCUBOOT_BOOT_MAX_ALIGN <= 128),
                "Unsupported value for MCUBOOT_BOOT_MAX_ALIGN for SWAP upgrade modes");
 #endif
 
@@ -124,8 +124,8 @@ _Static_assert(MCUBOOT_BOOT_MAX_ALIGN >= 8 && MCUBOOT_BOOT_MAX_ALIGN <= 32,
 
 /* Construct the swap_info field from swap type and image number */
 #define BOOT_SET_SWAP_INFO(swap_info, image, type)  {                          \
-                                                    assert((image) < 0x0F);    \
-                                                    assert((type)  < 0x0F);    \
+                                                    ASSERT((image) < 0x0F);    \
+                                                    ASSERT((type)  < 0x0F);    \
                                                     (swap_info) = (image) << 4 \
                                                                 | (type);      \
                                                     }

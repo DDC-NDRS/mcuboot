@@ -126,6 +126,7 @@ if MBEDTLS_ENABLE_HEAP
 
 config MBEDTLS_HEAP_SIZE
 	default 8192 if BOOT_RSA_PSA
+	default 8192 if BOOT_ECDSA_PSA
 	default 2048 if BOOT_ED25519_PSA
 	help
 	  The PSA internals need to be able to allocate memory for operation
@@ -134,6 +135,18 @@ config MBEDTLS_HEAP_SIZE
 endif # MBEDTLS_ENABLE_HEAP
 
 endif # BOOT_USE_PSA_CRYPTO
+
+# In the default mode, MCUboot uses PSA crypto for generating hashes and check signature validity,
+# it does not need an entropy source as it is not generating signatures, decrypting images or
+# using randomized instructions timing for hardening. Therefore default to external RNG/entropy
+# source which reduces build size and speeds up boot execution time
+if (BOOT_USE_MBEDTLS || BOOT_USE_PSA_CRYPTO) && !BOOT_FIH_PROFILE_HIGH && !BOOT_ENCRYPT_IMAGE
+
+choice MBEDTLS_PSA_CRYPTO_RNG_SOURCE
+	default MBEDTLS_PSA_CRYPTO_EXTERNAL_RNG
+endchoice
+
+endif # (BOOT_USE_MBEDTLS || BOOT_USE_PSA_CRYPTO) && !BOOT_FIH_PROFILE_HIGH && !BOOT_ENCRYPT_IMAGE
 
 menu "MCUBoot settings"
 
@@ -281,7 +294,8 @@ config BOOT_RSA_TF_PSA_CRYPTO_LEGACY
 	bool "Use legacy crypto from TF-PSA-Crypto (i.e. Mbed TLS 4.x)"
 	select BOOT_USE_MBEDTLS
 	select PSA_CRYPTO
-	select TEST_RANDOM_GENERATOR if !ENTROPY_HAS_DRIVER
+	select TEST_RANDOM_GENERATOR if !ENTROPY_HAS_DRIVER && (BOOT_FIH_PROFILE_HIGH || \
+		BOOT_ENCRYPT_IMAGE)
 	select PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY
 	select PSA_WANT_ALG_RSA_PKCKS1_V15
 	select PSA_WANT_ALG_RSA_PSS
@@ -294,7 +308,8 @@ config BOOT_RSA_PSA
 	bool "Use PSA API crypto"
 	select BOOT_USE_PSA_CRYPTO
 	select PSA_CRYPTO
-	select TEST_RANDOM_GENERATOR if !ENTROPY_HAS_DRIVER
+	select TEST_RANDOM_GENERATOR if !ENTROPY_HAS_DRIVER && (BOOT_FIH_PROFILE_HIGH || \
+		BOOT_ENCRYPT_IMAGE)
 	select MBEDTLS_ENABLE_HEAP if MBEDTLS_BUILTIN
 	select PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY
 	select PSA_WANT_ALG_RSA_PKCKS1_V15
@@ -346,6 +361,7 @@ config BOOT_ECDSA_PSA
 	bool "Use PSA crypto"
 	select BOOT_USE_PSA_CRYPTO
 	select PSA_CRYPTO
+	select MBEDTLS_ENABLE_HEAP if MBEDTLS_BUILTIN
 	select BOOT_IMG_HASH_ALG_SHA256_ALLOW
 	select BOOT_IMG_HASH_ALG_SHA512_ALLOW
 	select BOOT_ECDSA_PSA_DEPENDENCIES
@@ -394,7 +410,11 @@ config BOOT_ED25519_MBEDTLS
 	select BOOT_IMG_HASH_ALG_SHA256_ALLOW
 	select BOOT_IMG_HASH_ALG_SHA512_ALLOW
 	select MBEDTLS
-	select MBEDTLS_SHA512
+	select MBEDTLS_SHA512 if !MBEDTLS_VERSION_4_x
+	select PSA_CRYPTO if MBEDTLS_VERSION_4_x
+	select MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS if MBEDTLS_VERSION_4_x
+	select PSA_WANT_ALG_SHA_256 if MBEDTLS_VERSION_4_x
+	select PSA_WANT_ALG_SHA_512 if MBEDTLS_VERSION_4_x
 	select MBEDTLS_ASN1_PARSE_C if MBEDTLS_BUILTIN && !BOOT_KEY_IMPORT_BYPASS_ASN
 	select BOOT_AES_MBEDTLS_DEPENDENCIES if MBEDTLS_BUILTIN && BOOT_ENCRYPT_IMAGE
 
@@ -576,7 +596,7 @@ config BOOT_VALIDATE_SLOT0_ONCE
 
 config BOOT_PREFER_SWAP_OFFSET
 	bool "Prefer the newer swap offset algorithm"
-	default y if !$(dt_nodelabel_enabled,scratch_partition) && !SOC_FAMILY_ESPRESSIF_ESP32
+	default y if !$(dt_nodelabel_enabled,scratch_partition)
 	help
 	  If y, the BOOT_IMAGE_UPGRADE_MODE will default to using "offset" instead of "scratch".
 	  This is a separate bool config option, because Kconfig doesn't allow defaults to be

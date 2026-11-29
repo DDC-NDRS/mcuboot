@@ -343,7 +343,7 @@ int boot_write_trailer(const struct flash_area* fap, uint32_t off,
     align = ALIGN_UP(inlen, align);
     if (align > BOOT_MAX_ALIGN) {
         /* This should never happen */
-        assert(0);
+        ASSERT(0);
         return -1;
     }
     erased_val = flash_area_erased_val(fap);
@@ -479,8 +479,7 @@ int boot_write_copy_done(const struct flash_area* fap) {
     return boot_write_trailer_flag(fap, off, BOOT_FLAG_SET);
 }
 
-#ifndef MCUBOOT_BOOTUTIL_LIB_FOR_DIRECT_XIP
-
+#if !defined(MCUBOOT_BOOTUTIL_LIB_FOR_DIRECT_XIP) && !defined(MCUBOOT_BOOTUTIL_LIB_FOR_REVERT)
 static int flash_area_to_image(const struct flash_area* fa) {
     #if BOOT_IMAGE_NUMBER > 1
     uint8_t i = 0;
@@ -561,7 +560,7 @@ int boot_set_next(const struct flash_area* fa, bool active, bool confirm) {
 
         default :
             /* Something is not OK, this should never happen */
-            assert(0);
+            ASSERT(0);
             rc = BOOT_EBADIMAGE;
             break;
     }
@@ -629,13 +628,14 @@ int boot_set_next(const struct flash_area* fa, bool active, bool confirm) {
 
         default :
             /* Something is not OK, this should never happen */
-            assert(0);
+            ASSERT(0);
             rc = BOOT_EBADSTATUS;
     }
 
     return (rc);
 }
-#endif
+#endif /* !defined(MCUBOOT_BOOTUTIL_LIB_FOR_DIRECT_XIP) && \
+          !defined(MCUBOOT_BOOTUTIL_LIB_FOR_REVERT) */
 
 /*
  * This function is not used by the bootloader itself, but its required API

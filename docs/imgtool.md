@@ -3,7 +3,7 @@
 The Python program `scripts/imgtool.py` can be used to perform the
 operations that are necessary to manage keys and sign images.  Using
 this script should be preferred to the manual steps described in
-`doc/signed_images.md`.
+`docs/signed_images.md`.
 
 This program is written for Python3, and has several dependencies on
 Python libraries.  These can be installed using 'pip3':
@@ -36,7 +36,7 @@ key, as described above, you should replace the public key in the
 bootloader with the generated one.
 
 For Zephyr, the keys live in the file `boot/zephyr/keys.c`.  For
-mynewt, follow the instructions in `doc/signed_images.md` to generate
+mynewt, follow the instructions in `docs/signed_images.md` to generate
 the key file.
 
     ./scripts/imgtool.py getpub -k filename.pem
@@ -117,10 +117,10 @@ primary slot and adds a header and trailer that the bootloader is expecting:
       --public-key-format [hash|full]
                                       In what format to add the public key to the
                                       image manifest: full key or hash of the key.
-      --max-align [8|16|32]           Maximum flash alignment. Set if flash
+      --max-align [8|16|32|64|128]    Maximum flash alignment. Set if flash
                                       alignment of the primary and secondary slot
                                       differ and any of them is larger than 8.
-      --align [1|2|4|8|16|32]         Alignment used by swap update modes.
+      --align [1|2|4|8|16|32|64|128]  Alignment used by swap update modes.
       -v, --version TEXT              [required]
       -s, --security-counter TEXT     Specify the value of security counter. Use
                                       the `auto` keyword to automatically generate
@@ -160,7 +160,10 @@ primary slot and adds a header and trailer that the bootloader is expecting:
                                       increases the image size.
       --encrypt-keylen [128|256]      When encrypting the image using AES, select
                                       a 128 bit or 256 bit key len.
-      -E, --encrypt filename          Encrypt image using the provided public key.
+      -E, --encrypt filename          Encrypt image using a public key or a
+                                      base64-encoded AES-KW secret KEK. Use a
+                                      16-byte KEK for the default 128-bit mode,
+                                      or a 32-byte KEK with --encrypt-keylen 256.
                                       (Not supported in direct-xip or ram-load
                                       mode.)
       --save-enctlv                   When upgrading, save encrypted key TLVs

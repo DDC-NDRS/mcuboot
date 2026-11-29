@@ -151,7 +151,11 @@ bootutil_img_hash(struct boot_loader_state *state,
         base = 0;
     }
 
+#if defined(MCUBOOT_SWAP_USING_OFFSET)
+    bootutil_sha_update(&sha_ctx, (void *)(base + flash_area_get_off(fap) + sector_off), size);
+#else
     bootutil_sha_update(&sha_ctx, (void *)(base + flash_area_get_off(fap)), size);
+#endif
 #else /* MCUBOOT_HASH_STORAGE_DIRECTLY */
 #ifdef MCUBOOT_RAM_LOAD
 #ifdef MCUBOOT_SERIAL
@@ -203,8 +207,12 @@ bootutil_img_hash(struct boot_loader_state *state,
 
                 if (off >= hdr_size && off < tlv_off) {
                     blk_off = (off - hdr_size) & 0xf;
-                    boot_enc_decrypt(BOOT_CURR_ENC_SLOT(state, slot), off - hdr_size,
-                                     blk_sz, blk_off, tmp_buf);
+                    rc = boot_enc_decrypt(BOOT_CURR_ENC_SLOT(state, slot),
+                                          off - hdr_size, blk_sz, blk_off, tmp_buf);
+                    if (rc != 0) {
+                        bootutil_sha_drop(&sha_ctx);
+                        return -1;
+                    }
                 }
             }
 #endif

@@ -52,7 +52,7 @@ BOOT_LOG_MODULE_DECLARE(mcuboot);
 #endif
 
 #ifdef MCUBOOT_SERIAL
-static fih_ret image_data_in_ram;
+static FIH_DECLARE(image_data_in_ram, FIH_FAILURE);
 #endif
 
 /**
@@ -145,7 +145,7 @@ boot_decrypt_and_copy_image_to_sram(struct boot_loader_state *state,
     uint8_t * ram_dst = (void *)(IMAGE_RAM_BASE + img_dst);
 
     fap_src = BOOT_IMG_AREA(state, slot);
-    assert(fap_src != NULL);
+    ASSERT(fap_src != NULL);
 
     tlv_off = BOOT_TLV_OFF(hdr);
 
@@ -182,9 +182,12 @@ boot_decrypt_and_copy_image_to_sram(struct boot_loader_state *state,
              * Part of the chunk is encrypted payload */
             blk_sz = tlv_off - (bytes_copied);
         }
-        boot_enc_decrypt(BOOT_CURR_ENC_SLOT(state, slot),
+        rc = boot_enc_decrypt(BOOT_CURR_ENC_SLOT(state, slot),
                 (bytes_copied + idx) - hdr->ih_hdr_size, blk_sz,
                 blk_off, cur_dst);
+        if (rc != 0) {
+            goto done;
+        }
         bytes_copied += chunk_sz;
     }
     rc = 0;
@@ -217,7 +220,7 @@ boot_copy_image_to_sram(struct boot_loader_state *state, int slot,
 #endif
 
     fap_src = BOOT_IMG_AREA(state, slot);
-    assert(fap_src != NULL);
+    ASSERT(fap_src != NULL);
 
     /* Direct copy from flash to its new location in SRAM. */
     rc = flash_area_read(fap_src, 0, (void *)(IMAGE_RAM_BASE + img_dst), img_sz);
@@ -419,7 +422,7 @@ boot_remove_image_from_flash(struct boot_loader_state *state, uint32_t slot)
     BOOT_LOG_INF("Removing image %d slot %d from flash", BOOT_CURR_IMG(state),
                                                          slot);
     fap = BOOT_IMG_AREA(state, slot);
-    assert(fap != NULL);
+    ASSERT(fap != NULL);
 
     return boot_scramble_slot(fap, slot);
 }
@@ -448,7 +451,7 @@ void boot_init_image_data_in_ram(void)
 
 fih_ret boot_image_data_in_ram(void)
 {
-	return image_data_in_ram;
+	FIH_RET(image_data_in_ram);
 }
 
 void boot_set_image_data_in_nvm(void)

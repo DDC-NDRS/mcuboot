@@ -440,7 +440,7 @@ boot_decrypt_key(const uint8_t *buf, uint8_t *enckey)
 
 #if defined(MCUBOOT_ENCRYPT_KW)
 
-    assert(*bootutil_enc_key->len == BOOT_ENC_KEY_SIZE);
+    ASSERT(*bootutil_enc_key->len == BOOT_ENC_KEY_SIZE);
     rc = key_unwrap(buf, enckey, bootutil_enc_key);
 
 #endif /* defined(MCUBOOT_ENCRYPT_KW) */
@@ -584,7 +584,7 @@ boot_enc_load(struct boot_loader_state *state, int slot,
     uint32_t off;
     uint16_t len;
     struct image_tlv_iter it;
-#if MCUBOOT_SWAP_SAVE_ENCTLV
+#ifdef MCUBOOT_SWAP_SAVE_ENCTLV
     uint8_t *buf;
 #else
     uint8_t buf[BOOT_ENC_TLV_SIZE];
@@ -620,7 +620,7 @@ boot_enc_load(struct boot_loader_state *state, int slot,
         return -1;
     }
 
-#if MCUBOOT_SWAP_SAVE_ENCTLV
+#ifdef MCUBOOT_SWAP_SAVE_ENCTLV
     buf = bs->enctlv[slot];
     memset(buf, 0xff, BOOT_ENC_TLV_ALIGN_SIZE);
 #endif
@@ -670,7 +670,7 @@ boot_enc_valid(const struct enc_key_data *enc_state)
     return enc_state->valid;
 }
 
-void
+int
 boot_enc_encrypt(struct enc_key_data *enc, uint32_t off,
              uint32_t sz, uint32_t blk_off, uint8_t *buf)
 {
@@ -678,7 +678,7 @@ boot_enc_encrypt(struct enc_key_data *enc, uint32_t off,
 
     /* Nothing to do with size == 0 */
     if (sz == 0) {
-       return;
+       return 0;
     }
 
     memset(nonce, 0, 12);
@@ -688,11 +688,17 @@ boot_enc_encrypt(struct enc_key_data *enc, uint32_t off,
     nonce[14] = (uint8_t)(off >> 8);
     nonce[15] = (uint8_t)off;
 
-    assert(enc->valid == 1);
-    bootutil_aes_ctr_encrypt(&enc->aes_ctr, nonce, buf, sz, blk_off, buf);
+    if (enc->valid != 1) {
+        return -1;
+    }
+    if (bootutil_aes_ctr_encrypt(&enc->aes_ctr, nonce, buf, sz, blk_off, buf) != 0) {
+        return -1;
+    }
+
+    return 0;
 }
 
-void
+int
 boot_enc_decrypt(struct enc_key_data *enc, uint32_t off,
              uint32_t sz, uint32_t blk_off, uint8_t *buf)
 {
@@ -700,7 +706,7 @@ boot_enc_decrypt(struct enc_key_data *enc, uint32_t off,
 
     /* Nothing to do with size == 0 */
     if (sz == 0) {
-       return;
+       return 0;
     }
 
     memset(nonce, 0, 12);
@@ -710,8 +716,14 @@ boot_enc_decrypt(struct enc_key_data *enc, uint32_t off,
     nonce[14] = (uint8_t)(off >> 8);
     nonce[15] = (uint8_t)off;
 
-    assert(enc->valid == 1);
-    bootutil_aes_ctr_decrypt(&enc->aes_ctr, nonce, buf, sz, blk_off, buf);
+    if (enc->valid != 1) {
+        return -1;
+    }
+    if (bootutil_aes_ctr_decrypt(&enc->aes_ctr, nonce, buf, sz, blk_off, buf) != 0) {
+        return -1;
+    }
+
+    return 0;
 }
 
 /**
