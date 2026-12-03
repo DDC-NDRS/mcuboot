@@ -995,7 +995,7 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
     uint32_t src_size = 0;
     rc = boot_read_image_size(state, BOOT_SLOT_SECONDARY, &src_size);
     if (rc != 0) {
-        return rc;
+        return (rc);
     }
     #endif
 
@@ -1015,7 +1015,7 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
         this_size = boot_img_sector_size(state, BOOT_SLOT_PRIMARY, sect);
         rc = boot_erase_region(fap_primary_slot, size, this_size, false);
         if (rc != 0) {
-            return rc;
+            return (rc);
         }
 
         #if defined(MCUBOOT_OVERWRITE_ONLY_FAST) || \
@@ -1044,7 +1044,7 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
 
     rc = boot_erase_region(fap_primary_slot, off, sz, false);
     if (rc != 0) {
-        return rc;
+        return (rc);
     }
     #endif
 
@@ -1081,6 +1081,30 @@ static int /**/boot_copy_image(struct boot_loader_state* state, struct boot_stat
     #if defined(MCUBOOT_OVERWRITE_ONLY_FAST) || \
         defined(MCUBOOT_SWAP_USING_MOVE)     || \
         defined(MCUBOOT_SWAP_USING_OFFSET)
+    #ifndef MCUBOOT_OVERWRITE_ONLY
+    /* Bootstrap copy: complete the primary trailer before the magic marks
+     * it valid, and before the secondary trailer is erased below. An
+     * interruption in between must not leave a valid trailer without
+     * image_ok and copy_done: that image could neither be confirmed nor
+     * reverted, and its trailer would look like an interrupted swap.
+     * Overwrite-only never writes these flags.
+     */
+    if (BOOT_SWAP_TYPE(state) == BOOT_SWAP_TYPE_REVERT ||
+        BOOT_SWAP_TYPE(state) == BOOT_SWAP_TYPE_PERM) {
+        rc = boot_write_image_ok(fap_primary_slot);
+        if (rc != 0) {
+            return (rc);
+        }
+    }
+
+    if (BOOT_IS_UPGRADE(BOOT_SWAP_TYPE(state))) {
+        rc = boot_write_copy_done(fap_primary_slot);
+        if (rc != 0) {
+            return (rc);
+        }
+    }
+    #endif /* !MCUBOOT_OVERWRITE_ONLY */
+
     rc = boot_write_magic(fap_primary_slot);                    /* MCUBOOT_SEQ12 */
     if (rc != 0) {
         return (rc);
@@ -1238,7 +1262,7 @@ static int boot_swap_image(struct boot_loader_state* state, struct boot_status* 
             else if (rc != 0) {
                 BOOT_LOG_ERR("Failed to read image size; Image=%u slot=%d rc=%d",
                              image_index, BOOT_SLOT_PRIMARY, rc);
-                return rc;
+                return (rc);
             }
         }
 
@@ -1248,7 +1272,7 @@ static int boot_swap_image(struct boot_loader_state* state, struct boot_status* 
             if (rc != 0) {
                 BOOT_LOG_ERR("Failed to read image size; Image=%u slot=%d rc=%d",
                              image_index, BOOT_SLOT_SECONDARY, rc);
-                return rc;
+                return (rc);
             }
         }
 
@@ -1328,7 +1352,7 @@ static int boot_swap_image(struct boot_loader_state* state, struct boot_status* 
     #endif
     if (rc != 0) {
         BOOT_LOG_ERR("Swap failed; Image=%u rc=%d", image_index, rc);
-        return rc;
+        return (rc);
     }
 
     return BOOT_HOOK_CALL(boot_copy_region_post_hook, 0, BOOT_CURR_IMG(state),
@@ -1369,7 +1393,7 @@ static int boot_perform_update(struct boot_loader_state* state, struct boot_stat
     rc = boot_swap_image(state, bs);
     #endif
     if (rc != 0) {
-        return rc;
+        return (rc);
     }
 
     #ifndef MCUBOOT_OVERWRITE_ONLY
@@ -1432,7 +1456,7 @@ static int boot_complete_partial_swap(struct boot_loader_state* state,
      */
     rc = boot_swap_image(state, bs);
     if (rc != 0) {
-        return rc;
+        return (rc);
     }
 
     BOOT_SWAP_TYPE(state) = bs->swap_type;
@@ -1588,7 +1612,7 @@ boot_prepare_image_for_update(struct boot_loader_state* state,
              */
             BOOT_LOG_ERR("Failed reading boot status; Image=%u",
                          BOOT_CURR_IMG(state));
-            return rc;
+            return (rc);
         }
         #endif
 
@@ -1635,7 +1659,7 @@ boot_prepare_image_for_update(struct boot_loader_state* state,
             if (rc != 0) {
                 BOOT_LOG_ERR("Failed to complete interrupted swap; Image=%u",
                              BOOT_CURR_IMG(state));
-                return rc;
+                return (rc);
             }
             #endif
 
@@ -1658,7 +1682,7 @@ boot_prepare_image_for_update(struct boot_loader_state* state,
                 /* Don't boot with the headers from before the swap. */
                 BOOT_LOG_ERR("Failed reading image headers after swap; Image=%u",
                              BOOT_CURR_IMG(state));
-                return rc;
+                return (rc);
             }
 
             /* Swap has finished set to NONE */
@@ -1749,7 +1773,7 @@ static int boot_update_hw_rollback_protection(struct boot_loader_state* state) {
 
     rc = boot_read_swap_state_by_id(FLASH_AREA_IMAGE_PRIMARY(image_index), &swap_state);
     if (rc != 0) {
-        return rc;
+        return (rc);
     }
 
     /* Update the stored security counter with the active image's security
@@ -1774,7 +1798,7 @@ static int boot_update_hw_rollback_protection(struct boot_loader_state* state) {
         if (rc != 0) {
             BOOT_LOG_ERR("Security counter lock failed after image %d validation: %d",
                          BOOT_CURR_IMG(state), rc);
-            return rc;
+            return (rc);
         }
         #endif /* MCUBOOT_HW_ROLLBACK_PROT_LOCK */
     }
@@ -2483,7 +2507,7 @@ static int boot_select_or_erase(struct boot_loader_state* state) {
          */
         BOOT_LOG_WRN("Failed to read the trailer of the image in the %s slot.",
                      (active_slot == BOOT_SLOT_PRIMARY) ? "primary" : "secondary");
-        return rc;
+        return (rc);
     }
 
     if (active_swap_state->magic != BOOT_MAGIC_GOOD ||
@@ -2663,7 +2687,7 @@ static int boot_update_hw_rollback_protection(struct boot_loader_state* state) {
         if (rc != 0) {
             BOOT_LOG_ERR("Security counter lock failed after image %d validation: %d",
                          BOOT_CURR_IMG(state), rc);
-            return rc;
+            return (rc);
         }
         #endif /* MCUBOOT_HW_ROLLBACK_PROT_LOCK */
     #if defined(MCUBOOT_DIRECT_XIP) && defined(MCUBOOT_DIRECT_XIP_REVERT)
